@@ -8,10 +8,6 @@ Training-mode overlay that shows combos you write yourself, one file per charact
 - It shows the combos for the character on the side you pick (P1 or P2).
 - Steps are shown inline (`5A > 5B > 5C`), wrapping as needed. Untick **One line** at the
   bottom for a numbered list, one step per line.
-- It opens on a list of that character's combos, grouped by category (each group folds),
-  with a search box that matches combo and category names. Hovering a combo shows its route;
-  clicking opens it. **Combos** goes back to the list, and the arrows step through combos
-  in the list's order. A file with a single combo opens straight on it.
 
 ## Files
 
@@ -46,6 +42,14 @@ j.5C > 5C > [6D] > dl.2C > 3C(1) > 236A
 - Keywords are case-insensitive. CRLF line endings and a UTF-8 BOM are fine.
 - Steps written before the first `combo:` line go in a combo called "Untitled", and a
   combo with no steps is skipped. Both show up as warnings at the top of the window.
+
+## Choosing a combo
+
+The window opens on a list of the character's combos: those without a category first, then
+one folding group per `category:`. The search box matches combo and category names. Hovering
+a combo shows its route; clicking opens it. **Combos** goes back to the list, and the arrows
+step through combos in the list's order. A file with a single combo opens straight on it,
+and changing character goes back to the list.
 
 ## Ticking steps off
 
