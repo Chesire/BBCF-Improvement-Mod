@@ -8,6 +8,10 @@ Training-mode overlay that shows combos you write yourself, one file per charact
 - It shows the combos for the character on the side you pick (P1 or P2).
 - Steps are shown inline (`5A > 5B > 5C`), wrapping as needed. Untick **One line** at the
   bottom for a numbered list, one step per line.
+- It opens on a list of that character's combos, grouped by category (each group folds),
+  with a search box that matches combo and category names. Hovering a combo shows its route;
+  clicking opens it. **Combos** goes back to the list, and the arrows step through combos
+  in the list's order. A file with a single combo opens straight on it.
 
 ## Files
 
@@ -22,15 +26,19 @@ keep it open in a text editor while you practise.
 
 ```
 # Lines starting with # are comments.
+category: Midscreen
 combo: Midscreen BnB
 note: Shown under the combo name.
 5B > 5C > 2C
 6A > 236D
 
+category: Corner
 combo: Corner route
 j.5C > 5C > [6D] > dl.2C > 3C(1) > 236A
 ```
 
+- `category: <name>` puts the combos after it in that category, until the next `category:`
+  line (`category:` on its own goes back to none). Optional; the window's list groups by it.
 - `combo: <name>` starts a new combo.
 - `note: <text>` adds a line of notes to the current combo.
 - Any other line is one or more steps separated by `>` (`->` works too). A combo can
