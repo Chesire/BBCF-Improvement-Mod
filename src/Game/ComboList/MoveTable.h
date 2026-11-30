@@ -9,7 +9,8 @@
 //   3. Direction + button notation, decoded with the same rules ScrStateNames uses to display
 //      names, run the other way: 5C -> NmlAtk5C, 2D -> NmlAtk2D, j.5C -> NmlAtkAIR5C,
 //      j.2C -> NmlAtkAIR2C, 5D (2nd) -> NmlAtk5D_2nd. An attack always has its direction
-//      number: "j.C" is not read as an attack, so it can never be confused with "jc".
+//      number, except that a jumping attack may leave out the 5 when written with the dot:
+//      "j.C" is j.5C, while "jc" (no dot) stays a jump cancel.
 //   4. Built-in aliases for the universal moves: B+C -> throw, 4B+C, j.B+C, A+B (Crush
 //      Trigger), 6A+B (Counter Assault), Exceed Accel.
 //   5. A display name of any state ("Gauntlet Hades" for GauntletHades).

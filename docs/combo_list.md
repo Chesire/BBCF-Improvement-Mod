@@ -51,7 +51,7 @@ Steps are worked out from what you write; hover a step to see exactly what ticks
 | You write | Accepts | Notes |
 |---|---|---|
 | `5A`, `2B`, `6A`, `3C`, `5D (2nd)` | that normal only (`NmlAtk5A`, ...) | |
-| `j.5C`, `j5C`, `sj.5C`, `j.2C` | that air normal only (`NmlAtkAIR5C`, ...) | shown as `j.5C` |
+| `j.5C`, `j5C`, `sj.5C`, `j.2C`, `j.C` | that air normal only (`NmlAtkAIR5C`, ...) | `j.C` is `j.5C` (the dot is needed) |
 | `B+C` (`BC`, `6BC`, `Throw`), `4B+C`, `j.B+C` | forward, back and air throw | |
 | `A+B` (`CT`), `6A+B` (`CA`), `EA` | Crush Trigger, Counter Assault, Exceed Accel | |
 | `NmlAtk2A`, `ThrowExe`, any state name | that state | shown as the move: `NmlAtk2A` shows `2A` |
@@ -64,8 +64,10 @@ Steps are worked out from what you write; hover a step to see exactly what ticks
 | a special input the game's list does not name | any special, never a normal or throw | marked `?` |
 | anything else | any move | marked `?` |
 
-An attack always needs its direction number: write `j.5C`, not `j.C`. That keeps `jc`
-(jump cancel) and `sjc` (super jump cancel) unambiguous. A normal the character does not
+An attack needs its direction number, with one exception: a jumping attack may leave out the
+5, so `j.C` (also `sj.C`, `dj.C`) is `j.5C`. Keep the dot: `jc` without one is a jump cancel
+and `sjc` a super jump cancel. Ground attacks always need the number (`C` is not `5C`).
+Upper and lower case are the same everywhere: `5c`, `J.5C` and `nmlatk5c` all mean 5C. A normal the character does not
 have (a typo) is marked `!` and still only accepts that exact state, so nothing else ticks it.
 
 `step | name` overrides all of this for one step: `5B | NmlAtk5B`, `j.5C | j.5C/j.5B`
