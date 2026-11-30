@@ -6,6 +6,8 @@ Training-mode overlay that shows combos you write yourself, one file per charact
 - It only draws during a training match. Outside training it stays open but hidden, so it
   comes back by itself next time.
 - It shows the combos for the character on the side you pick (P1 or P2).
+- Steps are shown inline (`5A > 5B > 5C`), wrapping as needed. Untick **One line** at the
+  bottom for a numbered list, one step per line.
 
 ## Files
 

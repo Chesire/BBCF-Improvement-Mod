@@ -50,7 +50,7 @@ private:
 	int m_watchedSide = 0;      // 0 = P1, 1 = P2
 	int m_selectedCombo = 0;
 	int m_framesUntilPoll = 0;
-	bool m_oneLine = false;
+	bool m_oneLine = true;      // steps inline ("5A > 5B > 5C"); untick "One line" for a numbered list
 	bool m_showMoveNames = false;
 	float m_fontScale = 1.0f;
 
