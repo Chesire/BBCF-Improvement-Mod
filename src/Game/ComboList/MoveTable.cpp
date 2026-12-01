@@ -122,8 +122,8 @@ namespace
 			}
 		}
 
-		// An attack always has its direction number: 5A, 2B, j.5C. "A" or "j.C" on its own is
-		// not read as one.
+		// An attack always has its direction number: 5A, 2B, j.5C. "A" on its own is not read
+		// as one. ("j.C" is: Resolve adds the 5 first, see WithImpliedFive.)
 		if (n.empty() || !IsDigit(n[0]))
 			return std::string();
 		const std::string dir(1, n[0]);
@@ -151,6 +151,24 @@ namespace
 		while (digits < n.size() && IsDigit(n[digits]))
 			++digits;
 		return digits >= 2 && digits < n.size() && IsButton(n[digits]);
+	}
+
+	// "j.B" is j.5B: a jumping attack may leave out the 5. Only with the dot ("sj.B", "dj.B"
+	// too), so "jc" stays a jump cancel, and only in the air: a ground "B" is still not a move.
+	std::string WithImpliedFive(const std::string& text)
+	{
+		const std::string lower = Lower(text);
+		for (const char* p : { "sj.", "dj.", "hj.", "j." })
+		{
+			const std::string prefix(p);
+			if (!StartsWith(lower, prefix))
+				continue;
+			const std::string rest = Trim(text.substr(prefix.size()));
+			if (rest.size() == 1 && IsButton(static_cast<char>(std::tolower(static_cast<unsigned char>(rest[0])))))
+				return text.substr(0, prefix.size()) + "5" + rest;
+			return text;
+		}
+		return text;
 	}
 
 	// Like Normalize but keeps '.', so "jc" stays apart from anything with a dot in it.
@@ -565,6 +583,9 @@ ResolvedStep MoveTable::Resolve(const std::string& notation, const std::string& 
 		}
 	}
 
+	// j.C -> j.5C, unless the moves file maps "j.C" itself.
+	if (m_user.count(Normalize(core)) == 0)
+		core = WithImpliedFive(core);
 	ResolvedStep step = ResolveCore(core, matchKey);
 	step.hitLimit = step.match == StepMatch::Exact || step.match == StepMatch::AnySpecial
 		|| step.match == StepMatch::AnyMove ? hitLimit : 0;

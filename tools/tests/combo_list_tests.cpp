@@ -165,10 +165,35 @@ static void MoveTableTests()
 	CHECK(R(t, "ABCD").match == StepMatch::AutoPass);
 	CHECK(R(t, "anything", "-").match == StepMatch::AutoPass);
 
-	// An attack always carries its direction number: without one it is not read as an attack.
-	CHECK(R(t, "j.C").match == StepMatch::AnyMove);
-	CHECK(R(t, "C").match == StepMatch::AnyMove);
-	CHECK(R(t, "jC").match == StepMatch::AutoPass); // jc, whatever the case
+	// An attack carries its direction number. The one exception: a jumping attack may leave
+	// out the 5 when written with the dot. Without the dot "jc" is a jump cancel.
+	const ResolvedStep jb = R(t, "j.B");
+	CHECK(IsExact(jb, "NmlAtkAIR5B") && jb.display == "j.B");
+	CHECK(IsExact(R(t, "j.C"), "NmlAtkAIR5C"));
+	CHECK(IsExact(R(t, "j.c"), "NmlAtkAIR5C"));
+	CHECK(IsExact(R(t, "J.C"), "NmlAtkAIR5C"));
+	CHECK(IsExact(R(t, "j. C"), "NmlAtkAIR5C"));
+	CHECK(IsExact(R(t, "sj.C"), "NmlAtkAIR5C") && IsExact(R(t, "dj.B"), "NmlAtkAIR5B"));
+	CHECK(IsExact(R(t, "dl.j.C"), "NmlAtkAIR5C") && R(t, "dl.j.C").display == "dl.j.C");
+	const ResolvedStep jcOne = R(t, "j.C(1)");
+	CHECK(IsExact(jcOne, "NmlAtkAIR5C") && jcOne.hitLimit == 1 && jcOne.display == "j.C(1)");
+	CHECK(IsExact(R(t, "j.B+C"), "NmlAtkAirThrow")); // still the air throw
+	CHECK(IsExact(R(t, "j.2C"), "NmlAtkAIR2C"));     // other directions unchanged
+	CHECK(R(t, "C").match == StepMatch::AnyMove);    // only jumping attacks: no ground 5
+	CHECK(R(t, "B").match == StepMatch::AnyMove);
+	CHECK(R(t, "jC").match == StepMatch::AutoPass);  // jc, whatever the case
+	CHECK(R(t, "jB").match != StepMatch::Exact);     // no dot, no shorthand
+	CHECK(IsExact(R(TestTable("j.C = NmlAtkAIR2C\n"), "j.C"), "NmlAtkAIR2C")); // the moves file still wins
+
+	// Case never matters: upper and lower case attacks are the same step.
+	const char* const sameAs5C[] = { "5C", "5c", "dl.5c", "DL.5C", "NMLATK5C", "nmlatk5c" };
+	for (const char* text : sameAs5C)
+		CHECK(IsExact(R(t, text), "NmlAtk5C"));
+	CHECK(IsExact(R(t, "J.5C"), "NmlAtkAIR5C") && IsExact(R(t, "j.5c"), "NmlAtkAIR5C"));
+	CHECK(IsExact(R(t, "b+c"), "NmlAtkThrow") && IsExact(R(t, "THROW"), "NmlAtkThrow"));
+	CHECK(IsExact(R(t, "6a+b"), "NmlAtkDeadAngle") && IsExact(R(t, "j.b+c"), "NmlAtkAirThrow"));
+	CHECK(IsExact(R(t, "3c(1)"), "NmlAtk3C") && R(t, "3c(1)").hitLimit == 1);
+	CHECK(R(t, "SJC").match == StepMatch::AutoPass && R(t, "Dash").match == StepMatch::AutoPass);
 
 	// A normal this character does not have is still exact (so nothing else ticks it) but
 	// flagged.
