@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <random>
 #include <string>
+#include "Game/TrainingTools.h"
 
 DummyActionManager& DummyActionManager::Instance()
 {
@@ -71,7 +72,7 @@ const char* DummyActionManager::TriggerWhen(TriggerType trigger)
 	case UnlimitedPlaybackManager::Trigger_OnHitRecovery:
 		return "the instant the dummy stops being hit and can act again - not during a combo, and not after a knockdown";
 	case UnlimitedPlaybackManager::Trigger_ThrowTech:
-		return "after the dummy techs a throw";
+		return "the first frame the dummy can act after teching a throw, on the ground or in the air";
 	case UnlimitedPlaybackManager::Trigger_KeyPress:
 		return "when you press the playback hotkey";
 	case UnlimitedPlaybackManager::Trigger_OnLoop:
@@ -306,6 +307,22 @@ void DummyActionManager::SetActionsEnabled(TriggerType trigger, const std::vecto
 	Save();
 }
 
+void DummyActionManager::SetActionsDelay(TriggerType trigger, const std::vector<size_t>& indices, int delayFrames)
+{
+	delayFrames = (std::max)(0, delayFrames);
+	Trigger& slot = Get(trigger);
+	bool changed = false;
+	for (size_t index : indices)
+	{
+		if (index < slot.actions.size() && slot.actions[index].delayFrames != delayFrames)
+		{
+			slot.actions[index].delayFrames = delayFrames;
+			changed = true;
+		}
+	}
+	if (changed) { Save(); }
+}
+
 void DummyActionManager::SetAllActionsEnabled(TriggerType trigger, bool enabled)
 {
 	std::vector<size_t> all;
@@ -373,7 +390,8 @@ bool DummyActionManager::MoveActions(TriggerType trigger, const std::vector<size
 void DummyActionManager::SetRecordingName(TriggerType trigger, size_t index, const std::string& name)
 {
 	Trigger& slot = Get(trigger);
-	if (index >= slot.actions.size() || slot.actions[index].source != Source_Recording) { return; }
+	// Any action can be named. A recording with no name falls back to "slot N".
+	if (index >= slot.actions.size()) { return; }
 	slot.actions[index].recordingName = name;
 	Save();
 }
@@ -483,6 +501,16 @@ const DummyActionManager::Action* DummyActionManager::Pick(TriggerType trigger)
 
 std::string DummyActionManager::ActionSummary(const Action& action)
 {
+	std::string summary = ActionSourceSummary(action);
+	if (action.delayFrames > 0)
+	{
+		summary += "  " + FormatText(L("+%df").c_str(), action.delayFrames);
+	}
+	return summary;
+}
+
+std::string DummyActionManager::ActionSourceSummary(const Action& action)
+{
 	switch (action.source)
 	{
 	case Source_Notation:
@@ -492,7 +520,10 @@ std::string DummyActionManager::ActionSummary(const Action& action)
 		return action.fileName.empty() ? L("no file picked") : action.fileName;
 
 	case Source_CfSlot:
-		return FormatText(L("slot %d").c_str(), action.cfSlot);
+		// A live slot: whatever it holds when the trigger fires. A name, when given, leads.
+		return action.recordingName.empty()
+			? FormatText(L("slot %d").c_str(), action.cfSlot)
+			: action.recordingName + "  " + FormatText(L("(slot %d, live)").c_str(), action.cfSlot);
 
 	case Source_Recording:
 	{
@@ -533,8 +564,6 @@ std::string DummyActionManager::ActionSummary(const Action& action)
 		{
 			if (i) { summary += ", "; }
 			summary += ScrStateNames::Display(action.animations[i]->name);
-			const int delay = i < action.animationDelays.size() ? action.animationDelays[i] : 0;
-			if (delay) { summary += "+" + std::to_string(delay) + "f"; }
 		}
 		// The name matched, but a shared name like a 5B matches on anyone - say whose it was
 		// meant to be, so a lab loaded onto another dummy does not pass for the real thing.
@@ -555,11 +584,46 @@ std::string DummyActionManager::ActionSummary(const Action& action)
 	return "";
 }
 
+std::string DummyActionManager::ActionName(const Action& action)
+{
+	const std::string& name = action.recordingName;
+	if (name.empty()) { return ""; }
+	// Recordings used to be given "Slot N" when nobody named them, in whatever language was
+	// on at the time. That is a placeholder, not a name.
+	if (action.source == Source_Recording || action.source == Source_CfSlot)
+	{
+		if (name == FormatText(L("Slot %d").c_str(), action.cfSlot)
+			|| name == FormatText("Slot %d", action.cfSlot))
+		{
+			return "";
+		}
+	}
+	return name;
+}
+
+std::string DummyActionManager::ActionDescription(const Action& action)
+{
+	std::string detail = L(SourceLabel(action.source));
+	const std::string summary = ActionSummary(action);
+	if (!summary.empty()) { detail += "  -  " + summary; }
+	return detail;
+}
+
+std::string DummyActionManager::ActionDisplay(const Action& action)
+{
+	const std::string name = ActionName(action);
+	return name.empty() ? ActionDescription(action) : name;
+}
+
 std::string DummyActionManager::Summary(TriggerType trigger) const
 {
 	const Trigger& slot = Get(trigger);
 	if (slot.actions.empty()) { return ""; }
-	if (slot.actions.size() == 1) { return ActionSummary(slot.actions.front()); }
+	if (slot.actions.size() == 1)
+	{
+		const std::string name = ActionName(slot.actions.front());
+		return name.empty() ? ActionSummary(slot.actions.front()) : name;
+	}
 	return FormatText(L("%d actions").c_str(), static_cast<int>(slot.actions.size()));
 }
 
@@ -574,7 +638,9 @@ void DummyActionManager::SyncTriggerEnable()
 	for (int i = 0; i < UnlimitedPlaybackManager::Trigger_Count; ++i)
 	{
 		const TriggerType trigger = static_cast<TriggerType>(i);
-		playback.GetTrigger(trigger).enabled = IsRunnable(trigger);
+		// The Training page's master switch (TrainingTools.h): off, nothing is armed, and the
+		// table itself is left as it is.
+		playback.GetTrigger(trigger).enabled = IsRunnable(trigger) && TrainingTools::Enabled();
 	}
 }
 
@@ -626,7 +692,6 @@ void DummyActionManager::ResolveAnimations(const std::vector<scrState*>& states,
 			}
 
 			std::vector<scrState*> resolved;
-			std::vector<int> delays;
 			for (size_t i = 0; i < action.animationNames.size(); ++i)
 			{
 				for (scrState* state : states)
@@ -634,14 +699,11 @@ void DummyActionManager::ResolveAnimations(const std::vector<scrState*>& states,
 					if (state && state->name == action.animationNames[i])
 					{
 						resolved.push_back(state);
-						delays.push_back(i < action.animationDelays.size()
-							? action.animationDelays[i] : 0);
 						break;
 					}
 				}
 			}
 			action.animations = resolved;
-			action.animationDelays = delays;
 
 			if (resolved.size() != action.animationNames.size())
 			{
@@ -842,6 +904,8 @@ bool DummyActionManager::ExportTo(const std::string& path, const Extras* extras,
 			(action.source == Source_File ? out.embeddedFiles : out.frozenSlots)++;
 			const int slot = action.source == Source_CfSlot ? action.cfSlot : 1;
 			const bool enabled = action.enabled;
+			// A name the user gave survives the freeze.
+			if (!ActionName(action).empty()) { name = action.recordingName; }
 			action = Action{};
 			action.enabled = enabled;
 			action.source = Source_Recording;
@@ -921,6 +985,16 @@ bool DummyActionManager::WriteTo(const std::string& path, const TriggerTable& tr
 			fprintf(file, "\n[%d.%d]\n", static_cast<int>(trigger), static_cast<int>(i));
 			fprintf(file, "enabled=%d\n", action.enabled ? 1 : 0);
 			fprintf(file, "source=%d\n", static_cast<int>(action.source));
+			if (action.delayFrames > 0)
+			{
+				fprintf(file, "actiondelay=%d\n", action.delayFrames);
+			}
+			// Recordings write theirs below, always; any other action only once it is named.
+			if (action.source != Source_Recording && action.source != Source_CfSlot
+				&& !action.recordingName.empty())
+			{
+				fprintf(file, "name=%s\n", action.recordingName.c_str());
+			}
 
 			switch (action.source)
 			{
@@ -932,6 +1006,8 @@ bool DummyActionManager::WriteTo(const std::string& path, const TriggerTable& tr
 				break;
 			case Source_CfSlot:
 				fprintf(file, "slot=%d\n", action.cfSlot);
+				if (!action.recordingName.empty())
+					fprintf(file, "name=%s\n", action.recordingName.c_str());
 				break;
 			case Source_Recording:
 				fprintf(file, "slot=%d\n", action.cfSlot);
@@ -942,13 +1018,10 @@ bool DummyActionManager::WriteTo(const std::string& path, const TriggerTable& tr
 			case Source_Animation:
 			{
 				fprintf(file, "moves=%s\n", JoinList(action.animationNames).c_str());
-				std::vector<std::string> delays;
-				for (size_t d = 0; d < action.animationNames.size(); ++d)
-				{
-					delays.push_back(std::to_string(
-						d < action.animationDelays.size() ? action.animationDelays[d] : 0));
-				}
-				fprintf(file, "movedelays=%s\n", JoinList(delays).c_str());
+				// The same delay in the older per-move form too, which is the only delay an
+				// earlier build reads: going back to one keeps the timing. Read back here only
+				// when "actiondelay" is absent or 0, so the two always agree.
+				fprintf(file, "movedelays=%d\n", action.delayFrames);
 				fprintf(file, "naoto=%d\n", action.naotoEnSpecials ? 1 : 0);
 				if (!action.animationCharacter.empty())
 				{
@@ -1050,10 +1123,19 @@ bool DummyActionManager::ReadFrom(const std::string& path, bool includeUiSizes, 
 	bool inActionSection = false;
 	Action action;
 	bool actionPending = false;
+	// "movedelays=" - the per-move delays of an animation action, from before every action
+	// had a delay of its own. Folded into delayFrames by commit().
+	std::vector<int> legacyMoveDelays;
 
 	const auto commit = [&]() {
 		if (!actionPending) { return; }
 		actionPending = false;
+		const std::vector<int> moveDelays = legacyMoveDelays;
+		legacyMoveDelays.clear();
+		if (action.source == Source_Animation && !moveDelays.empty() && action.delayFrames == 0)
+		{
+			action.delayFrames = (std::max)(0, moveDelays.front());
+		}
 		if (currentTrigger < 0 || currentTrigger >= UnlimitedPlaybackManager::Trigger_Count
 			|| !action.IsSet())
 		{
@@ -1096,7 +1178,7 @@ bool DummyActionManager::ReadFrom(const std::string& path, bool includeUiSizes, 
 			{
 				Action one = action;
 				one.animationNames.assign(1, action.animationNames[m]);
-				one.animationDelays.assign(1, m < action.animationDelays.size() ? action.animationDelays[m] : 0);
+				one.delayFrames = m < moveDelays.size() ? (std::max)(0, moveDelays[m]) : 0;
 				Add(trigger, one);
 			}
 			action = Action{};
@@ -1234,12 +1316,13 @@ bool DummyActionManager::ReadFrom(const std::string& path, bool includeUiSizes, 
 		else if (key == "naoto")    { action.naotoEnSpecials = atoi(value.c_str()) != 0; }
 		else if (key == "character"){ action.animationCharacter = value; }
 		else if (key == "moves")    { action.animationNames = SplitList(value); }
+		else if (key == "actiondelay") { action.delayFrames = (std::max)(0, atoi(value.c_str())); }
 		else if (key == "movedelays")
 		{
-			action.animationDelays.clear();
+			legacyMoveDelays.clear();
 			for (const std::string& one : SplitList(value))
 			{
-				action.animationDelays.push_back(atoi(one.c_str()));
+				legacyMoveDelays.push_back(atoi(one.c_str()));
 			}
 		}
 	}

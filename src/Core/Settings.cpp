@@ -5,6 +5,8 @@
 #include "utils.h"
 #include <regex>
 #include "Core/interfaces.h"
+#include "Game/ReplayAi/BotFarm.h"
+#include "D3D9EXWrapper/ScreenScaling.h"
 
 #include <atlstr.h>
 #include <ctime>
@@ -146,6 +148,52 @@ void WriteEmbeddedConfigFiles()
 }
 
 
+bool Settings::WaitUntilLoaded(DWORD timeoutMs, const char* waiter)
+{
+	const volatile bool& loaded = settingsFileLoaded;
+	if (loaded)
+		return true;
+	const ULONGLONG start = GetTickCount64();
+	while (!loaded && GetTickCount64() - start < timeoutMs)
+		Sleep(1);
+	const bool ok = loaded;
+	MemoryBarrier();
+	ForceLog("[Init][Settings] %s waited %llu ms for settings.ini (%s)\n", waiter,
+		GetTickCount64() - start, ok ? "loaded" : "TIMED OUT, using defaults as read so far");
+	return ok;
+}
+
+int Settings::EffectiveMenuSize()
+{
+	const int chosen = settingsIni.menusize;
+	if (chosen >= 1 && chosen <= 4)
+		return chosen;
+	// Automatic: by the height the overlay is drawn at. That is the custom render size in the
+	// viewport modes that have one, else the monitor the game is on.
+	int height = 0;
+	if (settingsIni.viewport == 2)
+		height = settingsIni.renderheight;
+	else if (settingsIni.viewport == 3)
+		height = 768;
+	else
+	{
+		const HWND window = g_gameProc.hWndGameWindow;
+		MONITORINFO info = { sizeof(info) };
+		if (GetMonitorInfoW(MonitorFromWindow(window ? window : GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY), &info))
+			height = info.rcMonitor.bottom - info.rcMonitor.top;
+		else
+			height = GetSystemMetrics(SM_CYSCREEN);
+	}
+	const int size = height < 900 ? 1 : height < 1300 ? 2 : height < 1900 ? 3 : 4;
+	static int logged = -1;
+	if (logged != size)
+	{
+		logged = size;
+		LOG(1, "[Settings] MenuSize automatic: %d px high -> size %d\n", height, size);
+	}
+	return size;
+}
+
 void Settings::applySettingsIni(D3DPRESENT_PARAMETERS* pPresentationParameters)
 {
 	if (settingsIni.viewport != VIEWPORT_DEFAULT)
@@ -154,6 +202,10 @@ void Settings::applySettingsIni(D3DPRESENT_PARAMETERS* pPresentationParameters)
 		pPresentationParameters->BackBufferWidth = settingsIni.renderwidth;
 	}
 
+	// The legacy overrides of the game's own V-SYNC / Anti-alias options, until they have been
+	// moved into those options (GameDisplayOptions, DisplayOptionsMigrated). After that the game's
+	// own values decide, from either its menu or the mod's Interface page.
+	if (!settingsIni.displayOptionsMigrated)
 	switch (Settings::settingsIni.antialiasing)
 	{
 	case 0:
@@ -174,7 +226,12 @@ void Settings::applySettingsIni(D3DPRESENT_PARAMETERS* pPresentationParameters)
 
 	applyRuntimeSettings();
 
-	pPresentationParameters->PresentationInterval = settingsIni.vsync ? D3DPRESENT_INTERVAL_DEFAULT : D3DPRESENT_INTERVAL_IMMEDIATE;
+	if (!settingsIni.displayOptionsMigrated)
+		pPresentationParameters->PresentationInterval = settingsIni.vsync ? D3DPRESENT_INTERVAL_DEFAULT : D3DPRESENT_INTERVAL_IMMEDIATE;
+
+	// The game picture's fit: a window-sized backbuffer when the game's resolution is not the
+	// window's (ScreenScaling). Last, so it sees the size the game asked for.
+	ScreenScaling::OnPresentParams(pPresentationParameters);
 
 
 	//pPresentationParameters->Windowed = !settingsIni.fullscreen;
@@ -202,7 +259,6 @@ void Settings::applyRuntimeSettings()
 	g_modVals.frame_history_width = Settings::settingsIni.FrameHistoryWidth;
 	g_modVals.frame_history_height = Settings::settingsIni.FrameHistoryHeight;
 	g_modVals.frame_history_spacing = Settings::settingsIni.FrameHistorySpacing;
-	g_modVals.frame_history_auto_reset = Settings::settingsIni.frameHistoryAutoReset;
 	g_modVals.showHudWhenReplayPaused = Settings::settingsIni.showHudWhenReplayPaused ? 1 : 0;
 
 	//CA2W pszwide (host_c_str);
@@ -250,6 +306,11 @@ std::string Settings::readSettingsFilePropertyString(LPCWSTR key, LPCWSTR defaul
 	return pszConvertedAnsiString.m_psz;
 }
 
+
+void Settings::writeEmbeddedConfigFiles()
+{
+	WriteEmbeddedConfigFiles();
+}
 
 bool Settings::loadSettingsFile()
 {
@@ -319,6 +380,23 @@ bool Settings::loadSettingsFile()
                 settingsIni.generateDebugLogs = true;
         }
 
+        // Frame data (9.0.1): advantage used to be a column of the frame history bar, on by
+        // default (FrameHistoryShowAdvantage) but only seen with the bar itself on. An ini
+        // from before keeps showing exactly that (written once as FrameDataShowAdvantage);
+        // one with the bar off gets nothing new.
+        if (IsSettingMissingInIni(L"FrameDataShowAdvantage", strINIPath))
+        {
+                const bool legacyAdv = readSettingsFilePropertyInt(L"FrameHistoryShowAdvantage", L"1", strINIPath) != 0;
+                settingsIni.frameDataShowAdvantage = settingsIni.frameHistoryEnabled && legacyAdv;
+                ForceLog("[Init][Settings] FrameDataShowAdvantage absent: %d from FrameHistoryEnabled=%d FrameHistoryShowAdvantage=%d\n",
+                        settingsIni.frameDataShowAdvantage ? 1 : 0, settingsIni.frameHistoryEnabled ? 1 : 0, legacyAdv ? 1 : 0);
+                // Kept: decided once, from the ini as it was. Recomputed every boot it would flip
+                // as soon as the bar was toggled anywhere that writes only FrameHistoryEnabled
+                // (the Settings window). No ini at all keeps the built-in default and no file.
+                if (GetFileAttributes(strINIPath) != INVALID_FILE_ATTRIBUTES)
+                        changeSetting("FrameDataShowAdvantage", settingsIni.frameDataShowAdvantage ? "1" : "0");
+        }
+
         if (missingCount > 0)
         {
                 ForceLog("[Init][Settings] %d key(s) are not present in settings.ini and fell back "
@@ -339,6 +417,21 @@ bool Settings::loadSettingsFile()
                 LOG(1, "Settings::loadSettingsFile - SwapControllerPos forced off due to a known startup crash issue.\n");
         }
         settingsIni.swapControllerPos = false;
+
+	// A Ghost Bots worker copy draws nothing, but it reads the player's settings.ini: with a custom
+	// rendering size (Viewport 2/3, e.g. RenderingWidth/Height 3840x2304 = 3x) every hidden copy
+	// made its own 4K render targets, several copies ran a GTX card out of video memory and the
+	// copy crashed inside d3d9's CreateRenderTargetEx (Toby 12-22: 174 Steam dumps, all a null
+	// surface there at 0xF00 x 0x900, every ~4 s as each copy was relaunched). Workers use the
+	// game's own size.
+	if (BotFarm::IsWorker() && settingsIni.viewport != 1)
+	{
+		LOG(1, "Settings::loadSettingsFile - worker copy: Viewport %d (%dx%d) -> 1, the game's own size (no drawing here)\n",
+			settingsIni.viewport, settingsIni.renderwidth, settingsIni.renderheight);
+		settingsIni.viewport = 1;
+	}
+
+	MemoryBarrier();
 	settingsFileLoaded = true;
 	ForceLog("[Init][Settings] loadSettingsFile success\n");
 

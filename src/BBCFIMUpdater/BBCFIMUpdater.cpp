@@ -1,5 +1,6 @@
 #include <Windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -8,6 +9,9 @@
 #include <set>
 #include <string>
 #include <vector>
+
+#include "../Core/FirewallMirror.h"
+#include "../Core/LaaExeFlag.h"
 
 namespace
 {
@@ -410,11 +414,431 @@ namespace
 	void Relaunch(const Handoff& h)
 	{
 		if (!h.relaunch) return;
+		// Test only: a copy of the game outside Steam's install (the archived run copy) must
+		// not be relaunched through steam://, which always starts the Steam install.
+		wchar_t direct[4] = {};
+		if (GetEnvironmentVariableW(L"BBCF_IM_RELAUNCH_DIRECT", direct, 4) > 0 && direct[0] == L'1')
+		{
+			ShellExecuteW(nullptr, L"open", h.bbcfExePath.c_str(), nullptr, h.installRoot.c_str(), SW_SHOWNORMAL);
+			return;
+		}
 		HINSTANCE result = ShellExecuteW(nullptr, L"open", L"steam://rungameid/586140", nullptr, nullptr, SW_SHOWNORMAL);
 		if (reinterpret_cast<intptr_t>(result) > 32)
 			return;
 
 		ShellExecuteW(nullptr, L"open", h.bbcfExePath.c_str(), nullptr, h.installRoot.c_str(), SW_SHOWNORMAL);
+	}
+
+	// ---- Uninstall (--uninstall, started by the mod's Settings > Uninstall) ----
+	//
+	// Runs from a copy in %TEMP% (the mod extracts it from the DLL), so the version always
+	// matches the mod and nothing it deletes is in use by itself. Waits for the game, then
+	// clears 4 GB mode's flag in BBCF.exe (LaaExe.h: the file is then exactly Steam's again),
+	// removes the mod's files, and what versions before 9.0 made for their BBCF_IM_4GB.exe copy
+	// (registry values, and with one admin prompt its firewall rules). data\ and Save\ are never
+	// touched, apart from the files the mod itself put there.
+
+	struct UninstallStats
+	{
+		int deleted = 0;
+		unsigned long long bytes = 0;
+		std::vector<std::wstring> failed;
+	};
+
+	bool IsUnder(const std::wstring& root, const std::wstring& path)
+	{
+		std::wstring prefix = root;
+		if (!prefix.empty() && prefix.back() != L'\\')
+			prefix += L'\\';
+		return path.size() > prefix.size() && _wcsnicmp(path.c_str(), prefix.c_str(), prefix.size()) == 0 &&
+			path.find(L"\\..") == std::wstring::npos;
+	}
+
+	void DeleteOne(const Handoff& h, const std::wstring& path, UninstallStats& stats)
+	{
+		WIN32_FILE_ATTRIBUTE_DATA info = {};
+		if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info))
+			return;
+		if (!IsUnder(h.installRoot, path))
+			return;
+		if (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+			SetFileAttributesW(path.c_str(), info.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+		if (DeleteFileW(path.c_str()))
+		{
+			++stats.deleted;
+			stats.bytes += (static_cast<unsigned long long>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+			return;
+		}
+		Log(h, "Could not delete %s (Windows error %lu)", WideToUtf8(path).c_str(), GetLastError());
+		stats.failed.push_back(path);
+	}
+
+	// A folder and everything in it. Links are removed, never followed.
+	void DeleteTree(const Handoff& h, const std::wstring& folder, UninstallStats& stats)
+	{
+		if (!IsUnder(h.installRoot, folder) || !Exists(folder, true))
+			return;
+		WIN32_FIND_DATAW data;
+		HANDLE find = FindFirstFileW(Combine(folder, L"*").c_str(), &data);
+		if (find != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				const std::wstring name = data.cFileName;
+				if (name == L"." || name == L"..")
+					continue;
+				const std::wstring path = Combine(folder, name);
+				const bool isDir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+				if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+				{
+					if (isDir)
+						RemoveDirectoryW(path.c_str());
+					else
+						DeleteOne(h, path, stats);
+				}
+				else if (isDir)
+					DeleteTree(h, path, stats);
+				else
+					DeleteOne(h, path, stats);
+			} while (FindNextFileW(find, &data));
+			FindClose(find);
+		}
+		RemoveDirectoryW(folder.c_str());
+	}
+
+	void DeleteMatching(const Handoff& h, const std::wstring& folder, const wchar_t* pattern, UninstallStats& stats,
+		bool (*accept)(const std::wstring& name) = nullptr)
+	{
+		WIN32_FIND_DATAW data;
+		HANDLE find = FindFirstFileW(Combine(folder, pattern).c_str(), &data);
+		if (find == INVALID_HANDLE_VALUE)
+			return;
+		do
+		{
+			if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+				continue;
+			if (accept && !accept(data.cFileName))
+				continue;
+			DeleteOne(h, Combine(folder, data.cFileName), stats);
+		} while (FindNextFileW(find, &data));
+		FindClose(find);
+	}
+
+	// Converted custom songs: "c" + five digits + "_" + name + ".pac" (CustomMusicConverter),
+	// and the ".pac.gain" volume file next to each. The stock tracks are "000_btl_rg.pac" and
+	// the like, so this never matches one.
+	bool IsCustomSongPac(const std::wstring& name)
+	{
+		if (name.size() < 12 || (name[0] != L'c' && name[0] != L'C') || name[6] != L'_')
+			return false;
+		for (int i = 1; i <= 5; ++i)
+			if (name[i] < L'0' || name[i] > L'9')
+				return false;
+		const auto endsWith = [&name](const wchar_t* suffix)
+		{
+			const size_t n = wcslen(suffix);
+			return name.size() > n && _wcsicmp(name.c_str() + name.size() - n, suffix) == 0;
+		};
+		return endsWith(L".pac") || endsWith(L".pac.gain");
+	}
+
+	void DeleteRegistryValue(const Handoff& h, const wchar_t* key, const std::wstring& value, REGSAM extra)
+	{
+		HKEY handle = nullptr;
+		if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE | extra, &handle) != ERROR_SUCCESS)
+			return;
+		const LSTATUS status = RegDeleteValueW(handle, value.c_str());
+		if (status == ERROR_SUCCESS)
+			Log(h, "Removed registry value HKCU\\%s\\%s", WideToUtf8(key).c_str(), WideToUtf8(value).c_str());
+		RegCloseKey(handle);
+	}
+
+	// Returns how many of the copy's firewall rules are left (0 = none, or all removed).
+	int RemoveFirewallCopies(const Handoff& h, const std::wstring& copyPath)
+	{
+		CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+		std::wstring report;
+		const int found = FirewallMirror::RemoveFor(copyPath, false, &report);
+		CoUninitialize();
+		if (found <= 0)
+			return 0;
+		Log(h, "%d firewall rule(s) name %s; asking for admin rights to remove them.", found, WideToUtf8(copyPath).c_str());
+
+		wchar_t self[MAX_PATH * 2] = {};
+		GetModuleFileNameW(nullptr, self, MAX_PATH * 2);
+		const std::wstring parameters = L"--remove-firewall \"" + copyPath + L"\" --log \"" + h.logPath + L"\"";
+		SHELLEXECUTEINFOW info = { sizeof(info) };
+		info.fMask = SEE_MASK_NOCLOSEPROCESS;
+		info.lpVerb = L"runas";
+		info.lpFile = self;
+		info.lpParameters = parameters.c_str();
+		info.nShow = SW_HIDE;
+		if (!ShellExecuteExW(&info) || !info.hProcess)
+		{
+			Log(h, "Firewall cleanup was not allowed (Windows error %lu).", GetLastError());
+			return found;
+		}
+		WaitForSingleObject(info.hProcess, 60000);
+		DWORD code = 0;
+		GetExitCodeProcess(info.hProcess, &code);
+		CloseHandle(info.hProcess);
+		const int removed = static_cast<int>(code);
+		return removed < 0 ? found : (std::max)(0, found - removed);
+	}
+
+	int RunUninstall(const std::wstring& installRoot, const std::vector<DWORD>& waitPids, bool wipe)
+	{
+		wchar_t temp[MAX_PATH] = {};
+		GetTempPathW(MAX_PATH, temp);
+
+		Handoff h;
+		h.installRoot = installRoot;
+		h.logPath = Combine(temp, L"BBCF_IM_uninstall.log");
+		Log(h, "Uninstall started for %s (%s).", WideToUtf8(installRoot).c_str(), wipe ? "everything" : "keeping the player's files");
+
+		for (DWORD pid : waitPids)
+		{
+			HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+			if (process)
+			{
+				WaitForSingleObject(process, 60000);
+				CloseHandle(process);
+			}
+		}
+		if (!WaitForGame(h))
+		{
+			Log(h, "dinput8.dll is still in use; giving up.");
+			MessageBoxW(nullptr, L"BBCF Improvement Mod could not be uninstalled because the game is still running.\n\n"
+				L"Close BlazBlue Centralfiction and use Uninstall again.", L"BBCF IM Uninstall", MB_ICONERROR);
+			return 1;
+		}
+
+		// 4 GB mode: clear the flag in BBCF.exe. With only that bit changed back, the file is the
+		// one Steam installed, byte for byte.
+		const std::wstring bbcfExe = Combine(installRoot, L"BBCF.exe");
+		bool exeRestored = true;
+		if (LaaExeFlag::Read(bbcfExe) == LaaExeFlag::State::Flagged)
+		{
+			std::string error;
+			exeRestored = LaaExeFlag::Set(bbcfExe, false, L"BBCF.exe.bbcfim-old", error);
+			if (exeRestored)
+				Log(h, "Cleared the 4 GB flag in BBCF.exe; it is the stock exe again.");
+			else
+				Log(h, "Could not clear the 4 GB flag in BBCF.exe: %s", error.c_str());
+		}
+
+		// Versions before 9.0 ran 4 GB mode from a copy of the game.
+		const std::wstring copyPath = Combine(installRoot, L"BBCF_IM_4GB.exe");
+		const int firewallLeft = RemoveFirewallCopies(h, copyPath);
+
+		// 4 GB mode's mirrors of BBCF.exe's GPU preference and compatibility settings, and the
+		// profile backup markers. The values are named after the copy's path, so BBCF.exe's own
+		// settings are untouched.
+		DeleteRegistryValue(h, L"Software\\Microsoft\\DirectX\\UserGpuPreferences", copyPath, KEY_WOW64_64KEY);
+		DeleteRegistryValue(h, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers", copyPath, KEY_WOW64_64KEY);
+		if (RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\BBCF_IM") == ERROR_SUCCESS)
+		{
+			RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\BBCF_IM");
+			Log(h, "Removed HKCU\\Software\\BBCF_IM");
+		}
+		// The bbcfim:// replay links. The mod removes them before starting this, but it also
+		// registers them on a worker thread at every start, which can land after that removal
+		// when Uninstall is used in the first seconds; the game has exited by now.
+		if (RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\bbcfim") == ERROR_SUCCESS)
+		{
+			RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\bbcfim");
+			Log(h, "Removed the bbcfim:// replay links");
+		}
+
+		UninstallStats stats;
+		const std::wstring mod = Combine(installRoot, L"BBCF_IM");
+		for (const wchar_t* name : { L"dinput8.dll", L"BBCFIMUpdater.exe", L"USER_README.txt", L"BBCF_IM_4GB.exe",
+			L"BBCF_IM_4GB.exe.tmp", L"dinput8.pdb" })
+			DeleteOne(h, Combine(installRoot, name), stats);
+		DeleteMatching(h, installRoot, L"*.bak-before-*", stats);
+		DeleteMatching(h, installRoot, L"BBCF.exe.bbcfim-*", stats);   // 4 GB mode's leftovers
+		// The mod's temporary copies of the visible replays (ReplayFileManager); the replays
+		// themselves, and the archive of older ones, stay.
+		DeleteTree(h, Combine(installRoot, L"Save\\Replay\\tmp"), stats);
+
+		if (wipe)
+		{
+			for (const wchar_t* name : { L"settings.ini", L"palettes.ini", L"menus.ini" })
+				DeleteOne(h, Combine(installRoot, name), stats);
+			DeleteTree(h, Combine(installRoot, L"slots"), stats);
+			DeleteTree(h, mod, stats);
+			DeleteTree(h, Combine(installRoot, L"data\\Sound\\BGM\\custom"), stats);
+			DeleteTree(h, Combine(installRoot, L"data\\Sound\\BGM\\BBCFIM_Music"), stats);
+			DeleteTree(h, Combine(installRoot, L"data\\sound\\bgm_End\\BBCFIM_Music"), stats);
+			DeleteMatching(h, Combine(installRoot, L"data\\Sound\\BGM"), L"c*_*.pac*", stats, IsCustomSongPac);
+		}
+		else
+		{
+			// Everything that is not the player's: the updater, logs, crash dumps, caches,
+			// test dumps. Palettes, music, recordings, settings and save backups stay, so
+			// installing the mod again picks up where it left off.
+			for (const wchar_t* folder : { L"Updater", L"DebugHistory", L"CrashReports", L"URT_RE_BLOBS", L"URT_RE_HANG" })
+				DeleteTree(h, Combine(mod, folder), stats);
+			DeleteOne(h, Combine(mod, L"BBCFIM_Link.exe"), stats);   // the replay-link program
+			DeleteOne(h, Combine(mod, L"link_request.txt"), stats);
+			for (const wchar_t* pattern : { L"DEBUG*.txt", L"*.log", L"DCodeBlobFail_*.bin", L"*.tmp", L"*.bak-before-*",
+				L"bbsave_backup_before_rollback_*.dat", L"HookAddrCache.bin", L"PaletteCache.bin",
+				L"Laa*.txt" })   // 4 GB mode's markers (LaaExe.cpp)
+				DeleteMatching(h, mod, pattern, stats);
+		}
+
+		Log(h, "Uninstall finished: %d file(s), %llu bytes removed, %zu could not be removed, %d firewall rule(s) left.",
+			stats.deleted, stats.bytes, stats.failed.size(), firewallLeft);
+
+		wchar_t size[64] = {};
+		swprintf_s(size, L"%.1f MB", stats.bytes / (1024.0 * 1024.0));
+		std::wstring message = L"BBCF Improvement Mod has been uninstalled (" + std::to_wstring(stats.deleted) +
+			L" files, " + size + L").\n\nPress OK to start the game again, now without the mod.";
+		if (!wipe)
+			message += L"\n\nYour settings, palettes, music and recordings were kept in the game folder (settings.ini, palettes.ini, BBCF_IM), so reinstalling picks them up again.";
+		if (!stats.failed.empty())
+			message += L"\n\n" + std::to_wstring(stats.failed.size()) + L" file(s) could not be removed, starting with:\n" + stats.failed[0];
+		if (!exeRestored)
+			message += L"\n\nBBCF.exe still has 4 GB mode's flag (the file could not be changed). The game runs fine with it; to get Steam's exact file back, use Steam > BlazBlue Centralfiction > Properties > Installed Files > Verify integrity of game files.";
+		if (firewallLeft > 0)
+			message += L"\n\n" + std::to_wstring(firewallLeft) + L" Windows Firewall rule(s) for BBCF_IM_4GB.exe are still there (administrator permission was not given). They are harmless, and can be removed in Windows Defender Firewall > Advanced settings.";
+		message += L"\n\nDetails: " + h.logPath;
+		MessageBoxW(nullptr, message.c_str(), L"BBCF IM Uninstall", stats.failed.empty() ? MB_ICONINFORMATION : MB_ICONWARNING);
+
+		// Start the game again, the way an update does, but only once the mod is really gone:
+		// with dinput8.dll still there it would start with the mod.
+		Handoff relaunch;
+		relaunch.installRoot = installRoot;
+		relaunch.bbcfExePath = Combine(installRoot, L"BBCF.exe");
+		if (GetFileAttributesW(Combine(installRoot, L"dinput8.dll").c_str()) == INVALID_FILE_ATTRIBUTES)
+		{
+			Log(h, "Starting the game again.");
+			Relaunch(relaunch);
+		}
+		else
+			Log(h, "dinput8.dll is still there; not starting the game.");
+		return stats.failed.empty() ? 0 : 1;
+	}
+
+	// The mod runs this updater from its own %TEMP% folder; remove that folder once this
+	// process has exited.
+	void DeleteOwnTempFolder()
+	{
+		wchar_t self[MAX_PATH * 2] = {};
+		GetModuleFileNameW(nullptr, self, MAX_PATH * 2);
+		const std::wstring folder = Parent(self);
+		wchar_t temp[MAX_PATH] = {};
+		GetTempPathW(MAX_PATH, temp);
+		std::wstring tempRoot = temp;
+		if (!IsUnder(tempRoot, folder) || folder.find(L"BBCF_IM_Uninstall") == std::wstring::npos)
+			return;
+		std::wstring command = L"cmd.exe /c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"" + folder + L"\"";
+		STARTUPINFOW si = { sizeof(si) };
+		PROCESS_INFORMATION pi = {};
+		if (CreateProcessW(nullptr, &command[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, tempRoot.c_str(), &si, &pi))
+		{
+			CloseHandle(pi.hThread);
+			CloseHandle(pi.hProcess);
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// --open <bbcfim://replay/<file>>: a replay link from the replay database website ("Watch
+// in-game"). The mod registers bbcfim:// to BBCF_IM\BBCFIM_Link.exe (this program, embedded in
+// it). The request goes in BBCF_IM\link_request.txt next to this exe, where the mod
+// (ReplayLinks.cpp) picks it up; the game is started through Steam when it is not running, or
+// brought to the front. No window.
+namespace
+{
+	bool IsGameRunning(DWORD* pid)
+	{
+		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		if (snap == INVALID_HANDLE_VALUE)
+			return false;
+		PROCESSENTRY32W e = { sizeof(e) };
+		bool found = false;
+		for (BOOL ok = Process32FirstW(snap, &e); ok && !found; ok = Process32NextW(snap, &e))
+			if (_wcsicmp(e.szExeFile, L"BBCF.exe") == 0 || _wcsicmp(e.szExeFile, L"BBCF_IM_4GB.exe") == 0)
+			{
+				found = true;
+				if (pid)
+					*pid = e.th32ProcessID;
+			}
+		CloseHandle(snap);
+		return found;
+	}
+
+	BOOL CALLBACK RaiseGameWindow(HWND hwnd, LPARAM)
+	{
+		DWORD owner = 0;
+		GetWindowThreadProcessId(hwnd, &owner);
+		if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER))
+			return TRUE;
+		HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, owner);
+		if (!p)
+			return TRUE;
+		wchar_t path[MAX_PATH] = {};
+		DWORD size = MAX_PATH;
+		const bool game = QueryFullProcessImageNameW(p, 0, path, &size) &&
+			(wcsstr(path, L"\\BBCF.exe") || wcsstr(path, L"\\BBCF_IM_4GB.exe"));
+		CloseHandle(p);
+		if (!game)
+			return TRUE;
+		if (IsIconic(hwnd))
+			ShowWindow(hwnd, SW_RESTORE);
+		SetForegroundWindow(hwnd);
+		return FALSE;
+	}
+
+	int OpenLink(std::wstring url)
+	{
+		// bbcfim://replay/<file>[/]: a database replay file name only
+		std::wstring lower = url;
+		std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+		const std::wstring head = L"bbcfim://replay/";
+		if (lower.compare(0, head.size(), head) != 0)
+			return 2;
+		std::wstring file = url.substr(head.size());
+		while (!file.empty() && (file.back() == L'/' || file.back() == L'\\'))
+			file.pop_back();
+		if (file.size() < 5 || file.size() > 64 || _wcsicmp(file.c_str() + file.size() - 4, L".dat") != 0)
+			return 2;
+		for (wchar_t c : file)
+			if (!(iswalnum(c) || c == L'.' || c == L'_' || c == L'-') || c > 127)
+				return 2;
+
+		wchar_t self[MAX_PATH] = {};
+		GetModuleFileNameW(nullptr, self, MAX_PATH);
+		std::wstring folder = self;
+		folder = folder.substr(0, folder.find_last_of(L"\\/"));
+		const std::wstring request = folder + L"\\link_request.txt", part = request + L".part";
+		std::string text = "replay ";
+		for (wchar_t c : file)
+			text += (char)c;   // checked ASCII above
+		text += "\n";
+		HANDLE f = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (f == INVALID_HANDLE_VALUE)
+			return 3;
+		DWORD written = 0;
+		const bool ok = WriteFile(f, text.data(), (DWORD)text.size(), &written, nullptr) && written == text.size();
+		CloseHandle(f);
+		if (!ok || !MoveFileExW(part.c_str(), request.c_str(), MOVEFILE_REPLACE_EXISTING))
+			return 3;
+
+		if (IsGameRunning(nullptr))
+		{
+			// wake the mod (ReplayLinks.cpp waits on this event; no polling)
+			if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\BBCFIM_ReplayLink"))
+			{
+				SetEvent(ev);
+				CloseHandle(ev);
+			}
+			EnumWindows(RaiseGameWindow, 0);
+		}
+		else
+			ShellExecuteW(nullptr, L"open", L"steam://rungameid/586140", nullptr, nullptr, SW_SHOWNORMAL);
+		return 0;
 	}
 }
 
@@ -422,14 +846,94 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
 	int argc = 0;
 	LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+	for (int i = 1; argv && i + 1 < argc; ++i)
+		if (std::wstring(argv[i]) == L"--open")
+		{
+			const std::wstring url = argv[i + 1];
+			LocalFree(argv);
+			return OpenLink(url);
+		}
 	std::wstring handoffPath;
+	DWORD relaunchAfter = 0;
+	std::wstring relaunchExe;
+	std::wstring firewallLog;
 	for (int i = 1; i + 1 < argc; ++i)
 	{
 		if (std::wstring(argv[i]) == L"--handoff")
 			handoffPath = argv[i + 1];
+		else if (std::wstring(argv[i]) == L"--relaunch-after")
+			relaunchAfter = wcstoul(argv[i + 1], nullptr, 10);
+		else if (std::wstring(argv[i]) == L"--exe")
+			relaunchExe = argv[i + 1];
+		else if (std::wstring(argv[i]) == L"--log")
+			firewallLog = argv[i + 1];
+	}
+	std::wstring uninstallRoot, removeFirewallFor;
+	std::vector<DWORD> waitPids;
+	bool wipe = false;
+	for (int i = 1; i < argc; ++i)
+	{
+		const std::wstring arg = argv[i];
+		if (arg == L"--wipe")
+			wipe = true;
+		else if (arg == L"--uninstall" && i + 1 < argc)
+			uninstallRoot = argv[i + 1];
+		else if (arg == L"--wait-pid" && i + 1 < argc)
+			waitPids.push_back(wcstoul(argv[i + 1], nullptr, 10));
+		else if (arg == L"--remove-firewall" && i + 1 < argc)
+			removeFirewallFor = argv[i + 1];
 	}
 	if (argv)
 		LocalFree(argv);
+
+	if (!removeFirewallFor.empty())
+	{
+		// Uninstall, started elevated: remove the rules 4 GB mode copied for BBCF_IM_4GB.exe.
+		// Exit code: rules removed, or -1 if the firewall could not be read.
+		CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+		std::wstring report;
+		int removed = 0;
+		const int found = FirewallMirror::RemoveFor(removeFirewallFor, true, &report, &removed);
+		CoUninitialize();
+		if (!firewallLog.empty())
+		{
+			FILE* file = nullptr;
+			if (_wfopen_s(&file, firewallLog.c_str(), L"ab") == 0 && file)
+			{
+				const std::string text = "[" + Stamp() + "] remove-firewall " + WideToUtf8(removeFirewallFor) + ": found=" +
+					std::to_string(found) + " removed=" + std::to_string(removed) + "\r\n" + WideToUtf8(report);
+				fwrite(text.data(), 1, text.size(), file);
+				fclose(file);
+			}
+		}
+		return found < 0 ? -1 : removed;
+	}
+
+	if (!uninstallRoot.empty())
+	{
+		const int result = RunUninstall(uninstallRoot, waitPids, wipe);
+		DeleteOwnTempFolder();
+		return result;
+	}
+
+	if (relaunchAfter != 0)
+	{
+		// The mod just switched BBCF.exe to or from 4 GB mode (LaaExe.cpp): once the game has
+		// closed, start it again the way the player did, through Steam, so Windows reads the
+		// exe's new header.
+		HANDLE game = OpenProcess(SYNCHRONIZE, FALSE, relaunchAfter);
+		if (game)
+		{
+			WaitForSingleObject(game, 60000);
+			CloseHandle(game);
+		}
+		Sleep(1000); // let Steam notice the game stopped before asking it to start again
+		Handoff relaunch;
+		relaunch.bbcfExePath = relaunchExe;
+		relaunch.installRoot = Parent(relaunchExe);
+		Relaunch(relaunch);
+		return 0;
+	}
 
 	Handoff h;
 	if (handoffPath.empty() || !LoadHandoff(handoffPath, h))

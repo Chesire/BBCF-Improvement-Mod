@@ -2,6 +2,7 @@
 
 #include "Core/HotkeyManager.h"
 #include "Core/Settings.h"
+#include "Overlay/Window/MaintenanceDialogs.h"
 
 #include "imgui.h"
 
@@ -20,6 +21,9 @@ public:
 	void Open(const char* initialFilter = nullptr);
 
 	void DrawModal();
+
+	// Relaunches the game (through Steam when it can) and exits this copy.
+	static void RestartGameNow();
 
 private:
 	struct SettingRow
@@ -54,4 +58,5 @@ private:
 	std::vector<SettingRow> m_settingRows;
 	// Survives closing the popup, so reopening it lands where you left off.
 	int m_currentPage = 0;
+	MaintenanceDialogs m_maintenance;
 };

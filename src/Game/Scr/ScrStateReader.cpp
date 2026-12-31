@@ -2,10 +2,13 @@
 #include "ScrStateReader.h"
 #include "Core/interfaces.h"
 #include "Core/logger.h"
+#include "Core/utils.h"
 #include "Game/characters.h"
 #include "CmdList.h"
 #include "ScrMoveRegistrations.h"
 #include <chrono>
+#include <set>
+#include <Windows.h>
 #include <iostream>
 #include <fstream>
 #include <algorithm>
@@ -234,13 +237,47 @@ std::vector<scrState*> parse_scr(char* bbcf_base_addr, int player_num) {
 
 	return states_parsed;
 }
+// The commands CmdList.h lists by total size (size_4 .. size_148), as one lookup: the argument
+// bytes after the 4-byte command id, or -1 for a command in none of the lists. It replaces 19
+// linear std::find passes over ~1,160 ids for every command of every state, which made the walk
+// cost ~250 ms per character in a Debug build. The lists hold no id twice (checked), so the
+// order they used to be searched in does not change any answer.
+static int ListedCmdArgBytes(unsigned long cmd)
+{
+	struct Table
+	{
+		std::vector<int16_t> bytes;
+		Table()
+		{
+			const std::pair<const std::vector<unsigned int>*, int> lists[] = {
+				{ &size_4, 4 }, { &size_8, 8 }, { &size_12, 12 }, { &size_16, 16 }, { &size_20, 20 },
+				{ &size_24, 24 }, { &size_28, 28 }, { &size_32, 32 }, { &size_36, 36 }, { &size_40, 40 },
+				{ &size_44, 44 }, { &size_48, 48 }, { &size_52, 52 }, { &size_68, 68 }, { &size_72, 72 },
+				{ &size_84, 84 }, { &size_88, 88 }, { &size_132, 132 }, { &size_148, 148 },
+			};
+			unsigned int maxId = 0;
+			for (const auto& list : lists)
+				for (unsigned int id : *list.first)
+					maxId = id > maxId ? id : maxId;
+			bytes.assign(maxId + 1, -1);
+			for (const auto& list : lists)
+				for (unsigned int id : *list.first)
+					if (bytes[id] < 0)
+						bytes[id] = (int16_t)(list.second - 4);
+		}
+	};
+	static const Table table;
+	return cmd < table.bytes.size() ? table.bytes[cmd] : -1;
+}
+
 bool is_sprite_active_frame(char* name_addr, std::map<std::string, JonbDBEntry>* jonbin_map) {
 	if (name_addr == nullptr) { return false; }
 	std::string cmd_str32(name_addr);
 	auto match = jonbin_map->find(cmd_str32); //try to find the string[32] of the command in the map
 	if (match != jonbin_map->end()) { //safety check
-		JonbDBEntry entry = jonbin_map->at(cmd_str32); // if its in the map access it and do whatever you wanna do with it
-		return entry.hitbox_count;
+		// Read in place: copying the entry (its sprite name strings) for every sprite command was
+		// thousands of allocations per character.
+		return match->second.hitbox_count;
 		//bool is_active = entry->hitbox_count;
 		//...etc
 	}
@@ -267,6 +304,12 @@ int parse_state(char* addr,
 	//CMD = *(addr + offset);
 	offset += 4;
 	FrameInvuln invuln = FrameInvuln::None; //flag to turn on/off invuln windows
+	// Invul timer (cmd 22008): "invulnerable for the next N frames", with whatever attributes are set at
+	// the time. It is a separate switch from setInvincible (22007), so it is collected here and laid over
+	// the per-frame vector once the whole state has been walked. See docs/Decompilation/Invulnerability.md.
+	struct InvulTimerSet { unsigned int start; unsigned int frames; FrameInvuln attrs; };
+	std::vector<InvulTimerSet> invulTimers;
+	FrameInvuln invulAttrs = FrameInvuln::All; // the state-entry default (0x998 = 0xBBDF9) has every attribute set
 	//int iter = 0;
 	//PS: I may have been calling uint32 char for some reason here, not sure why tbh, gotta double check before changing the comments
 	while (CMD != 0x1) {
@@ -355,11 +398,19 @@ int parse_state(char* addr,
 			uint16_t thro = *(uint32_t*)(addr + offset) * (uint16_t)FrameInvuln::Throw; //thro is throw, throw is a reserved word
 			offset += 4;
 			invuln = (FrameInvuln)(head | body | leg  | thro);// note the missing projectile assumed "approach" since its not implemented yet
+			invulAttrs = invuln;
 			RecordRetroSpan(prev_frames, s->frame_invuln_status.size());
 			for (size_t i = prev_frames; i < s->frame_invuln_status.size(); i++) {//when invuln is turned on/off I need to retroactively remove the last sprite length added, since it applies its effect to the start, not end of the sprite
 				s->frame_invuln_status[i] = invuln;
 			}
 
+		}
+		else if (CMD == 22008) {
+			// invul timer call(int); like the other commands it takes effect at the start of the last sprite.
+			uint32_t frames;
+			memcpy(&frames, addr + offset, 4);
+			invulTimers.push_back({ prev_frames, frames, invulAttrs });
+			offset += 4;
 		}
 		else if (CMD == 2002 || CMD == 23027) {
 			//refreshMultihit(more like disableHitbox)  call() 2002
@@ -485,61 +536,9 @@ int parse_state(char* addr,
 		}
 
 		//these are the commands in the script in not interested in using
-		else if (std::find(size_4.begin(), size_4.end(), CMD) != size_4.end()) {
-		}
-		else if (std::find(size_8.begin(), size_8.end(), CMD) != size_8.end()) {
-			offset += 4;
-		}
-		else if (std::find(size_12.begin(), size_12.end(), CMD) != size_12.end()) {
-			offset += 8;
-		}
-		else if (std::find(size_16.begin(), size_16.end(), CMD) != size_16.end()) {
-			offset += 12;
-		}
-		else if (std::find(size_20.begin(), size_20.end(), CMD) != size_20.end()) {
-			offset += 16;
-		}
-		else if (std::find(size_24.begin(), size_24.end(), CMD) != size_24.end()) {
-			offset += 20;
-		}
-		else if (std::find(size_28.begin(), size_28.end(), CMD) != size_28.end()) {
-			offset += 24;
-		}
-		else if (std::find(size_32.begin(), size_32.end(), CMD) != size_32.end()) {
-			offset += 28;
-		}
-		else if (std::find(size_36.begin(), size_36.end(), CMD) != size_36.end()) {
-			offset += 32;
-		}
-		else if (std::find(size_40.begin(), size_40.end(), CMD) != size_40.end()) {
-			offset += 36;
-		}
-		else if (std::find(size_44.begin(), size_44.end(), CMD) != size_44.end()) {
-			offset += 40;
-		}
-		else if (std::find(size_48.begin(), size_48.end(), CMD) != size_48.end()) {
-			offset += 44;
-		}
-		else if (std::find(size_52.begin(), size_52.end(), CMD) != size_52.end()) {
-			offset += 48;
-		}
-		else if (std::find(size_68.begin(), size_68.end(), CMD) != size_68.end()) {
-			offset += 64;
-		}
-		else if (std::find(size_72.begin(), size_72.end(), CMD) != size_72.end()) {
-			offset += 68;
-		}
-		else if (std::find(size_84.begin(), size_84.end(), CMD) != size_84.end()) {
-			offset += 80;
-		}
-		else if (std::find(size_88.begin(), size_88.end(), CMD) != size_88.end()) {
-			offset += 84;
-		}
-		else if (std::find(size_132.begin(), size_132.end(), CMD) != size_132.end()) {
-			offset += 128;
-		}
-		else if (std::find(size_148.begin(), size_148.end(), CMD) != size_148.end()) {
-			offset += 144;
+		else if (ListedCmdArgBytes(CMD) >= 0) {
+			// One of the commands CmdList.h only knows the size of: skip its arguments.
+			offset += ListedCmdArgBytes(CMD);
 		}
 
 
@@ -587,6 +586,18 @@ int parse_state(char* addr,
 		//CMD = *(unsigned long*)(addr + offset);
 		offset += 4;
 
+	}
+
+	// Lay the invul timers over the frames. A later 22008 replaces whatever is left of an earlier one
+	// (Hakumen's j.5D sets 10, then 0 to end it early), so each one runs until the next one starts.
+	for (size_t t = 0; t < invulTimers.size(); t++) {
+		size_t end = (size_t)invulTimers[t].start + invulTimers[t].frames;
+		if (t + 1 < invulTimers.size() && invulTimers[t + 1].start < end)
+			end = invulTimers[t + 1].start;
+		if (end > s->frame_invuln_status.size())
+			end = s->frame_invuln_status.size();
+		for (size_t i = invulTimers[t].start; i < end; i++)
+			s->frame_invuln_status[i] = (FrameInvuln)((uint16_t)s->frame_invuln_status[i] | (uint16_t)invulTimers[t].attrs);
 	}
 
 	g_scrStats.statesParsed++;
@@ -733,3 +744,57 @@ void override_state(char* addr, char* new_state) {
 	//Having the values right is ESSENTIAL, this makes sure
 	//that we don't scan unwanted memory and leading our game to crash
 	long base = (long)modinfo.lpBaseOfDll;*/
+
+namespace
+{
+	// The script packs a fault was caught in (the pack's address, as loaded): not walked again.
+	std::set<uintptr_t> g_badScripts;
+
+	void ParseInto(char* base, int player, std::vector<scrState*>* out)
+	{
+#ifdef BBCF_DEV_TOOLS
+		// Test: BBCF_IM\scr_fault_test.txt makes the parse read an unmapped address, as
+		// GuillotineD's script did (proves the guard catches it before the crash handlers do).
+		if (GetFileAttributesW(GamePathW(L"BBCF_IM\\scr_fault_test.txt").c_str()) != INVALID_FILE_ATTRIBUTES)
+		{
+			volatile const char* bad = (const char*)(uintptr_t)0x10;   // the null page: never mapped
+			out->push_back((scrState*)(uintptr_t)*bad);
+		}
+#endif
+		*out = parse_scr(base, player);
+	}
+
+	// No C++ objects with destructors here: SEH and unwinding cannot share a function.
+	bool ParseSeh(char* base, int player, std::vector<scrState*>* out, DWORD* code)
+	{
+		__try
+		{
+			ParseInto(base, player, out);
+			return true;
+		}
+		__except (*code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER)
+		{
+			return false;
+		}
+	}
+}
+
+std::vector<scrState*> parse_scr_guarded(char* bbcf_base_addr, int player_num)
+{
+	CharData* p1 = g_interfaces.player1.GetData();
+	CharData* p2 = g_interfaces.player2.GetData();
+	const int slot = (player_num == 2 && p1 && p2 && p1->charIndex == p2->charIndex) ? 1 : player_num;
+	const uintptr_t pack = (uintptr_t)*(char**)(bbcf_base_addr + (slot == 2 ? FPAC_OFFSET_FROM_BBCF_P2 : FPAC_OFFSET_FROM_BBCF_P1));
+	if (pack && g_badScripts.count(pack))
+		return std::vector<scrState*>{};
+	std::vector<scrState*> states;
+	DWORD code = 0;
+	if (ParseSeh(bbcf_base_addr, player_num, &states, &code))
+		return states;
+	g_badScripts.insert(pack);
+	CharData* c = slot == 2 ? p2 : p1;
+	LOG(1, "[Scr] P%d (%s) script could not be read (exception 0x%08X inside the parser - a modified or unexpected "
+		"character script?): frame history and the script views show nothing for it this match.\n", player_num,
+		c && c->charIndex >= 0 ? getCharacterNameByIndexA(c->charIndex).c_str() : "?", (unsigned)code);
+	return std::vector<scrState*>{};
+}

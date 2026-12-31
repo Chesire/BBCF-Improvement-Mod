@@ -77,6 +77,7 @@ void OnlinePaletteManager::RecvPaletteInfoPacket(Packet* packet)
 	if (received.decided && received.haveInfo)
 		received = ReceivedPalette(); // the info of the next palette
 	memcpy_s(&received.data.palInfo, sizeof(IMPL_info_t), packet->data, sizeof(IMPL_info_t));
+	TerminatePalInfoStrings(received.data.palInfo);
 	received.haveInfo = true;
 	IdentifySender(received, packet->roomMemberIndex);
 
@@ -165,8 +166,23 @@ void OnlinePaletteManager::OnMatchInit()
 	m_playerVoiceChoices[0] = -1;
 	m_playerVoiceChoices[1] = -1;
 	m_matchInitPending = true;
+	m_sentThisMatch = false;
 	m_loggedMatchInitWait = false;
 	OnUpdate();
+}
+
+void OnlinePaletteManager::OnLateIMPlayer(uint64_t steamId)
+{
+	if (!m_sentThisMatch || !m_pRoomManager->IsRoomFunctional() || m_pRoomManager->IsThisPlayerSpectator())
+		return;
+	for (const IMPlayer& player : m_pRoomManager->GetIMPlayersInCurrentMatchNonSpec())
+	{
+		if (player.steamID.ConvertToUint64() != steamId)
+			continue;
+		LOG(1, "[OnlinePalette] %s answered as a mod user after our palettes went out: sending them again\n", player.steamName.c_str());
+		SendPalettePackets();
+		return;
+	}
 }
 
 void OnlinePaletteManager::OnUpdate()
@@ -211,6 +227,7 @@ void OnlinePaletteManager::OnUpdate()
 		LOG(1, "[OnlinePalette] Local palette handle became ready; sending match-init palette packets\n");
 		SendPalettePackets();
 		m_matchInitPending = false;
+		m_sentThisMatch = true;
 		m_loggedMatchInitWait = false;
 	}
 
@@ -366,6 +383,12 @@ void OnlinePaletteManager::TryApplyReceived(uint16_t matchPlayerIndex)
 			PaletteBlockList::IsUserBlocked(received.senderSteamId) ? "the player" : "the palette");
 		return;
 	}
+	// Only reached once this battle's match init has run for that side (IsPaletteDataReady), so a
+	// palette that arrived while we were still loading waits for it instead of being written with
+	// the previous battle's colour.
+	LOG(1, "[OnlinePalette] Showing palette '%s' from %s on matchPlayerIndex=%u (native colour %d)\n",
+		received.haveInfo ? received.data.palInfo.palName : "?", received.senderName.c_str(), matchPlayerIndex,
+		GetPlayerCharPaletteHandle(matchPlayerIndex).GetOrigPalIndex());
 	ShowReceived(matchPlayerIndex);
 }
 

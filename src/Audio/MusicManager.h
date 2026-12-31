@@ -8,6 +8,7 @@
 #include <atomic>
 #include <mutex>
 #include "CustomMusicConverter.h"
+#include "MusicPackage.h"
 
 struct MusicTrack {
     int id;
@@ -48,6 +49,16 @@ public:
 
     const MusicTrack* GetCurrentTrack() const { return m_currentTrack; }
     int GetCurrentTrackId() const { return m_currentTrackId; }
+    bool IsModControllingBgm() const { return m_modControllingBgm; }   // false: the game's own song plays
+    bool MatchStarted() const { return m_matchInitSeen; }   // OnMatchInit ran for this match (its load is done)
+    // Every rendered frame, any screen: Update runs on the game-frame hook, which stands still
+    // in menus and on the versus screen, so "started" is cleared here once the match is left
+    // (else the next match's load reads as started: listeners followed songs into it).
+    void NoteScene() { if (m_matchInitSeen && !IsInMatch()) m_matchInitSeen = false; }
+    // How long this match has run (ms, JukeboxPlayer::NowClockMs time, from OnMatchInit); -1 when
+    // no match has started. The same moment of the match on two PCs is the same value: a
+    // spectator compares it with the decider's to know how far behind its screen runs.
+    double MatchElapsedMs() const;
     int GetGameMusicId() const { return m_gameMusicId; }
 
     const std::vector<MusicTrack>& GetAllTracks() const { return m_tracks; }
@@ -67,7 +78,13 @@ public:
     // Returns false when the track could not be started at all (no such filename, or the
     // .pac behind it is missing/unreadable). Rotation uses that to move past a track it
     // cannot play instead of asking for it again forever.
-    bool PlayTrack(int trackId, bool force = false);
+    // `reason` names the caller in DEBUG.txt (user pick, rotation, queued match track...),
+    // so a report can tell what changed the music and why without asking.
+    bool PlayTrack(int trackId, bool force = false, const char* reason = "other");
+
+    // One line of Jukebox state for DEBUG.txt: on/off, rotation, match-start choices, the
+    // track playing and what kind it is, and how many replacements are active.
+    std::string DescribeForDiagnostics() const;
 
     // Play an arbitrary .pac for auditioning, given a path relative to data/Sound/BGM/
     // (without the .pac extension) and the cue name inside it. Used by the replacement
@@ -87,7 +104,27 @@ public:
     //
     // The volume is baked into the converted .pac, so setting it queues a reconversion.
     float GetCustomTrackVolumeDb(int trackId) const;
+    // The same by source name (the custom folder's file name, or a kept song's full path),
+    // for a song not converted yet: it is converted at this volume when it is.
+    float GetCustomVolumeBySource(const std::string& source) const;
+    void SetCustomVolumeBySource(const std::string& source, float volumeDb);
     void SetCustomTrackVolumeDb(int trackId, float volumeDb);
+    // Builds before 9.0 kept a replacement's volume per replaced track (bgm_replacements.ini
+    // [Gain]), not on the song. Taken onto the songs once, for any song with no volume of its own
+    // (`gains`: source name -> dB); false when that was done already. The mark lives in this
+    // file, so an older build rewriting it (a downgrade) makes its gains be taken in again.
+    bool AdoptOldReplacementGains(const std::vector<std::pair<std::string, float>>& gains);
+    bool OldReplacementGainsAdopted() const { return m_oldGainsAdopted; }
+    // A game song's own volume (a Jukebox CD "ost:<name>", 2026-12-18), kept in the same
+    // section as the user's songs under that key; BgmReplacementManager makes the copy that
+    // plays it. Saved at once; nothing is converted here.
+    float GetGameSongVolumeDb(const std::string& cdKey) const { return GetCustomVolumeBySource(cdKey); }
+    void SetGameSongVolumeDb(const std::string& cdKey, float volumeDb);
+    // Game songs standing in for others could carry a volume of their own on that entry (an
+    // older build's [Gain]); taken onto the game song once, like AdoptOldReplacementGains
+    // (the mark, GameGainsAdopted, is in this file for the same reason).
+    bool GameReplacementGainsAdopted() const { return m_gameGainsAdopted; }
+    void MarkGameReplacementGainsAdopted();
     // Source file for a custom track id, or empty for a native one.
     std::string GetCustomTrackSourceName(int trackId) const;
     // The song's own ReplayGain, already applied on top of the user's offset. `found`
@@ -101,6 +138,10 @@ public:
     bool HasStartedCustomMusicDiscovery() const { return m_customMusicStarted.load(); }
     float GetCustomMusicProgress() const;
     std::string GetCustomMusicStatus() const;
+    // The scan's place: the file it is on (of all the custom songs, cached ones included).
+    void GetCustomMusicCounts(int& done, int& total) const { done = m_customMusicCurrent.load(); total = m_customMusicTotal.load(); }
+    // A song's volume before it is first converted (an import's new songs): no rescan of its own.
+    void PresetCustomVolumeBySource(const std::string& source, float volumeDb);
     int GetCustomTrackCount() const { return m_customTrackCount.load(); }
 
     // True when actually in a match (Training / Challenge / local VS / online),
@@ -115,7 +156,7 @@ public:
 
     // True when the mod has taken over BGM (played a custom track via XACT) and
     // thus left non-native state in Bank[13] that scene transitions must clean up.
-    bool IsControllingBgm() const { return m_modControllingBgm || m_customBgmLoaded; }
+    bool IsControllingBgm() const { return m_modControllingBgm || m_customBgmLoaded || (m_openerLoaded && IsInMatch()); }
 
     void SetRotationMode(MusicRotationMode mode) { m_rotationMode = mode; }
     MusicRotationMode GetRotationMode() const { return m_rotationMode; }
@@ -149,6 +190,47 @@ public:
     void LoadPreferences();
     void ResetPreferences();
 
+    // ---- Playlists (*.bbcfim-playlist) ----------------------------------------------
+    // A playlist is the Jukebox as it is set up now, in one file: which tracks are ticked,
+    // the rotation settings, and every custom song with its volume - the songs themselves
+    // included, so it works on another PC. Loading one swaps all of that in: tracks it
+    // does not mention are unticked, its custom songs are copied into the custom folder
+    // (once; loading it again reuses them) and nothing else there is deleted.
+    // The music replacement setup travels with it too - every replacement song, what it
+    // replaces, its volume and whether it is on - and loading the playlist puts exactly that
+    // setup back, so the file is the whole of your music on any PC.
+    bool ExportPlaylist(const std::string& path);
+    // `addOnly` (the Jukebox, 9.0): the file's replacements go on top of the user's and nothing
+    // of the user's (settings, ticks) is changed; what the file ticked is kept for the Jukebox
+    // to make a playlist of (LastImportedPlaylist).
+    bool ImportPlaylist(const std::string& path, bool addOnly = false);
+    struct ImportedPlaylist
+    {
+        std::string name;                   // the file's name
+        bool shuffle = false;
+        std::vector<int> trackIds;          // the game's songs it ticked
+        std::vector<std::string> ostKeys;   // game songs it ticked in their replaced version ("ost:<file>")
+        std::vector<std::string> songFiles; // its songs it ticked, by file name in the custom folder
+    };
+    const ImportedPlaylist& LastImportedPlaylist() const { return m_lastImported; }
+    bool IsPlaylistBusy() const { return m_playlistExport.valid() || m_playlistImport.valid() || m_playlistWaitingForSongs; }
+    // The outcome of the last save/load, once.
+    bool ConsumePlaylistMessage(std::string& message, bool& ok);
+    // Playlists saved or loaded before, newest first, for swapping between them quickly.
+    const std::vector<std::string>& GetRecentPlaylists() const { return m_recentPlaylists; }
+    void ForgetRecentPlaylist(const std::string& path);
+    // Finishes background saves/loads. Called from the game tick and the Jukebox draw.
+    void PollPlaylistJobs();
+    // Where a playlist save or load has got, for a progress bar. A load goes through
+    // unpacking, then converting its custom songs and its music replacements.
+    struct PlaylistProgress {
+        enum Stage { None, Saving, Unpacking, CustomSongs, Replacements } stage = None;
+        int done = 0;
+        int total = 0;
+        float fraction = 0.0f;
+    };
+    PlaylistProgress GetPlaylistProgress() const;
+
     // Dynamic track id ranges. Custom Jukebox songs and BGM replacements both appear in
     // the track list, and both need ids that can never collide with a native one or be
     // written into the game's own BGM-id fields. They are separate ranges because the two
@@ -168,7 +250,51 @@ public:
     static bool IsCustomTrackId(int trackId) {
         return trackId >= kCustomTrackIdBase && trackId < kCustomTrackIdEnd;
     }
-    static bool IsReplacementTrackId(int trackId) { return trackId >= kReplacementTrackIdBase; }
+    // Songs other players shared (Audio/MusicShare), numbered from here for this session.
+    static const int kSharedTrackIdBase = 900000;
+    static bool IsReplacementTrackId(int trackId) { return trackId >= kReplacementTrackIdBase && trackId < kSharedTrackIdBase; }
+    static bool IsSharedTrackId(int trackId) { return trackId >= kSharedTrackIdBase; }
+    // A .pac by path ("BBCFIM_Shared/<id>", or a game song's own file) as a track MusicManager
+    // can play in a match, with the cue it plays; the same path gives the same id. Music
+    // sharing plays received songs this way, and the decider's game songs from their original
+    // files (a listener's own replacement of the song is not what the decider hears).
+    static int RegisterSharedTrack(const std::string& pacRelNoExt, const std::string& cue = "000_btl_rg");
+    // The next track played joins part way in (music sharing): it should be at `seconds` at
+    // the moment `clockMs` (JukeboxPlayer::NowClockMs), so it starts that much further in.
+    static void JoinNextAt(double seconds, double clockMs);
+    // Music sharing's plan. The track the rotation plays when this song ends (the same one it
+    // will then play: drawn once, ahead), -1 when the song just goes on (no rotation).
+    int PeekNextTrack();
+    // Listening along: asked when the song ends, before the rotation. -1: no say (the rotation
+    // as usual), -2: the song goes on (the decider's does), else the track to play.
+    static void SetFollowNext(int (*provider)());
+    // Music sharing, the match's first song. The decider's: what the next match will open on
+    // with the rotation (drawn now, ahead, and then the one OnMatchInit plays), -1 when the
+    // match will play the game's own song. The listener's: asked at match start; a track id
+    // plays instead of its own opening song (-1: its own as usual, -3: the game's song as
+    // loaded, which music sharing pointed at the decider's for this match).
+    int PredictOpener();
+    static void SetFollowOpener(int (*provider)());
+    // Listening along, before the match: what FollowOpener will answer, without using it up
+    // (-3: an answer the match loader cannot act on). For the match loader hook below.
+    static void SetPeekFollowOpener(int (*provider)());
+    // Every frame on every screen (JukeboxLibrary::Update): the coming match's first song, for
+    // the match loader to load in place of the game's song (see m_openerLoaded).
+    void PublishMatchOpener();
+    // True while music is shared with someone (deciding for listeners, or listening along):
+    // the match's first song then starts on the first frame of the round intro on both sides
+    // (a frame of the battle's own lockstep timeline online), not when each side's load is done.
+    static void SetSharingNow(bool (*provider)());
+    // The listener's match opens on the game's song pointed at the decider's (FollowOpener -3):
+    // that track is what plays (its length from the file it points at, its clock from the cue
+    // once it starts), whatever the game's own song id reads.
+    void AdoptGameSong(int trackId);
+    // Streaming (music sharing): the song playing in a match is read by XACT straight from the
+    // game's slot buffer, so bytes arriving after it started are written into that buffer.
+    // `serial` changes with every load; Write is a no-op unless `trackId` is the one playing
+    // and its buffer is still the slot's. Both on the game thread.
+    static unsigned PlayingSerial(int trackId);
+    static bool WritePlaying(int trackId, unsigned serial, size_t offset, const void* data, size_t size);
     // The BgmReplacementManager table index a published replacement row came from, or -1 for
     // any other id. The mapping lives with the id scheme so no caller has to redo the
     // arithmetic and get it wrong.
@@ -184,6 +310,8 @@ public:
     // nullptr for an id with no file.
     static const char* GetBgmCueName(int trackId);
     static int GetTrackDuration(int trackId);
+    // Diagnostic: the length of what the game has loaded in its match BGM slot, in frames.
+    static int GameSlotDurationFrames();
 
     // Publishes the BGM replacements the user has assigned as tracks of their own, so they
     // can be played from the Jukebox directly instead of only being heard when the game
@@ -207,8 +335,12 @@ public:
         std::string cueName;   // "008_btl_bn" - the original base filename
     };
     static std::vector<ReplacementTrackFile> s_replacementTrackFiles;
+    static std::vector<ReplacementTrackFile> s_sharedTrackFiles;
 
     int GetSongPlaybackFrames() const { return m_songPlaybackFrames; }
+    // The Jukebox paused the match's song (a real XACT pause): the song clock stands still
+    // until it resumes, so the rotation does not move on during the pause.
+    void SetClockPaused(bool paused);
     std::string GetSongTimeString() const;
 
     // Effective advance threshold: the current track's true duration (read from
@@ -245,6 +377,28 @@ public:
     void RestoreNativeBgmForMatchEnd();
 
     void OnMatchInit();
+
+    // Playlists (JukeboxLibrary, 2026-12-14). Once set, the rotation plays `everyMatch` in its
+    // own order (the same track may be in it twice) instead of the ticked tracks, and a match
+    // whose song has a playlist in `forSong` (keyed by the song's Jukebox id; Rebellion III by
+    // RebellionIII::kTrackId) plays that playlist from its second CD on when each song ends -
+    // even with the rotation off. Its first CD is the game's own load (the library puts it in
+    // the song's place in the file table).
+    struct PlayList
+    {
+        std::vector<int> ids;
+        bool shuffle = false;
+        bool loop = true;      // false: the last song keeps repeating
+        int opening = -1;      // a song's playlist: the CD the match opened on (the table's pick)
+    };
+    void SetPlayLists(const PlayList& everyMatch, const std::map<int, PlayList>& forSong);
+    bool IsSongPlaylistActive() const { return m_songListActive; }
+    // Plays a playlist from its start now, for the rest of this match (a match only).
+    bool PlayPlayListNow(const PlayList& list);
+    // Songs the Jukebox plays from where the user keeps them (full paths), converted with the
+    // custom folder's. Their CustomTrackInfo/source name is the full path.
+    void SetExtraSongPaths(const std::vector<std::string>& paths);
+    const std::vector<std::string>& GetExtraSongPaths() const { return m_extraSongPaths; }
     void ResetRotationTimer() { m_framesSinceLastChange = 0; m_songPlaybackFrames = 0; }
 
     static int* s_musicSelectX;
@@ -258,7 +412,7 @@ public:
 
 private:
     MusicManager();
-    ~MusicManager() = default;
+    ~MusicManager();
 
     void BuildTrackList();
     void DiscoverCustomTracks();
@@ -268,7 +422,7 @@ private:
     // by walking it in order, so a category has to stay contiguous - which means whichever
     // of the two changed, the region is rebuilt as a whole rather than patched in place.
     void RebuildDynamicTracks();
-    void ChangeMusicIfNeeded();
+    void ChangeMusicIfNeeded(bool followOnly = false);
     void UpdateMusicState();
     void ShufflePlaylist();
     int SelectNextTrack();
@@ -279,8 +433,13 @@ private:
     // the rematch override has always covered, plus Training. Story and Arcade are left
     // alone on purpose - their BGM is part of a scripted scene, not a match's song.
     bool IsTrackOverrideMode() const;
+    // "game", "custom" (Jukebox import) or "replacement" (BBCFIM_Music/), for the logs.
+    const char* TrackKind(int trackId, const char* bgmName) const;
     void DetectSceneExitAndUnload();
     bool PlayTrackPhysically(uintptr_t modBase, int trackId, const char* bgmName, int* outDurationFrames, int presentedId, const char* cueOverride = nullptr);
+    // PlayTrackPhysically with every C++ exception caught: it runs on the game's main thread,
+    // where one that got out would reach BBCF's WinMain catch(...) and close the game.
+    bool PlayTrackPhysicallyGuarded(uintptr_t modBase, int trackId, const char* bgmName, int* outDurationFrames, int presentedId, const char* cueOverride = nullptr);
 
     std::vector<MusicTrack> m_tracks;
     // The dynamic rows, kept so RebuildDynamicTracks can re-append them without asking
@@ -308,6 +467,10 @@ private:
     std::atomic<int> m_customMusicTotal{ 0 };
     std::atomic<int> m_customTrackCount{ 0 };
     std::map<std::string, float> m_customTrackVolume;   // source file name -> dB
+    bool m_oldGainsAdopted = false;   // AdoptOldReplacementGains ran ([Settings] OldGainsAdopted)
+    bool m_gameGainsAdopted = false;  // game songs' entry volumes taken onto them ([Settings] GameGainsAdopted)
+    std::vector<std::string> m_extraSongPaths;          // songs kept outside the custom folder
+    bool m_customRescanQueued = false;                  // a rescan asked for while one ran
     std::map<std::string, bool> m_categoryExpanded;     // category -> shown open
     std::map<int, std::string> m_customTrackSource;     // track id -> source file name
     std::map<int, float> m_customTrackTagGain;          // track id -> its own ReplayGain
@@ -316,12 +479,89 @@ private:
     std::string m_customMusicStatus = "Custom music loads when the Jukebox is opened";
     std::future<std::vector<CustomTrackInfo>> m_customMusicFuture;
 
+    // Playlists
+    std::future<MusicPackage::WriteResult> m_playlistExport;
+    std::future<MusicPackage::ReadResult> m_playlistImport;
+    std::shared_ptr<MusicPackage::Progress> m_playlistProgress;   // the save/load running now
+    bool m_playlistConvertingReplacements = false;   // a load's replacements still converting
+    std::string m_playlistPath;
+    bool m_playlistAddOnly = false;
+    ImportedPlaylist m_lastImported;
+    // Set by a load, applied once the custom folder has been rescanned and the songs have
+    // ids: source file name -> ticked. Every custom song not listed ends up unticked.
+    std::map<std::string, bool> m_pendingPlaylistSongs;
+    bool m_playlistWaitingForSongs = false;
+    bool m_playlistRescanQueued = false;
+    std::vector<std::string> m_recentPlaylists;
+    std::string m_playlistMessage;
+    bool m_playlistMessageOk = true;
+    bool m_hasPlaylistMessage = false;
+    std::string m_playlistSetupNote;   // what the load did to the replacements, for its message
+    void RememberRecentPlaylist(const std::string& path);
+    void ApplyPendingPlaylistSongs();
+    void SetPlaylistMessage(const std::string& message, bool ok);
+
     MusicRotationMode m_rotationMode = MusicRotationMode::Sequential;
     bool m_repeatSingle = false;
     MatchTrackChoice m_matchStartTrackChoice = MatchTrackChoice::CharacterSelectTrack;
     MatchTrackChoice m_rematchTrackChoice = MatchTrackChoice::CharacterSelectTrack;
 
     std::vector<int> m_shuffledPlaylist;
+    // Playlists (SetPlayLists). Positions, not ids, say where a list is: ids repeat.
+    bool m_listsSet = false;
+    PlayList m_everyList;
+    std::map<int, PlayList> m_songLists;
+    PlayList m_songList;            // the one playing for this match's song
+    bool m_songListActive = false;
+    bool m_songListDecided = false;
+    int m_framesInMatch = 0;
+    int m_everyPos = -1;
+    int m_songPos = -1;
+    std::vector<int> m_listDeck;    // shuffled positions still to play
+    bool m_listDeckUsed = false;    // a full shuffled pass has started
+    bool m_listDone = false;        // a list that does not loop has played to its end
+    int m_peekedNext = -3;          // PeekNextTrack's draw (-3: none), for m_peekedFor
+    int m_predictedOpener = -1;     // PredictOpener's draw, for the choice it was drawn for
+    MatchTrackChoice m_predictedChoice = MatchTrackChoice::CharacterSelectTrack;
+    int m_predictedLast = -1;       // m_lastPlaylistTrackId when it was drawn
+    int OpenerAfter(int startFrom); // the match's opening track from the playlist (-1: the game's song)
+    // Where the lists stood before PeekNextTrack's draw, put back if its song never plays.
+    struct ListState {
+        int everyPos = -1, songPos = -1;
+        std::vector<int> deck;
+        bool deckUsed = false, done = false;
+        std::vector<int> shuffled;
+        int shuffleIndex = 0, sequentialIndex = 0;
+    };
+    ListState m_prePeek;
+    bool m_peekHeld = false;        // PeekNextTrack's draw has moved the list, its song not played yet
+    ListState SaveListState() const;
+    void UndoPeek();
+    int TakeNextTrack();
+    // The match's first song, loaded by the game itself: the match loader (0x555A20) reads the
+    // match song's table entry at 0x5566E4, where a hook hands it this song's file instead, so the
+    // song is in place before the game starts the match's music (before 2026-12-24 the game's own
+    // song played first and PlayTrack replaced it up to an intro later: "music starts and then
+    // swaps"). Published every frame outside a match (PublishMatchOpener, from JukeboxLibrary's
+    // update: the game-frame hook does not run in menus), taken over by OnMatchInit when the
+    // loader used it (AdoptLoadedOpener).
+    int MatchOpenerToLoad();
+    void ClearPublishedOpener();
+    bool OnVictoryScreen() const;
+    void AdoptLoadedOpener(int trackId, int gameSong);
+    void RestoreListState(const ListState& st);
+    ListState m_prePredict;
+    bool m_predictHeld = false;     // PredictOpener's draw has moved the list, its match not started yet
+    bool m_openerLoaded = false;    // the match plays m_currentTrackId, loaded by the game (AdoptLoadedOpener)
+    bool m_followingOpener = false; // this match opens on the decider's song (listening along)
+    bool m_matchInitSeen = false;   // OnMatchInit ran, cleared when the match is left
+    bool m_adoptClock = false;      // AdoptGameSong: its clock taken from the cue once it plays
+    double m_matchStartMs = 0.0;     // OnMatchInit, JukeboxPlayer::NowClockMs
+    bool m_reclockGameSong = false; // OnMatchInit: the match's song is a new load, even with the last one's id (a rematch)
+    int m_peekedFor = -1;
+    void DecideSongList();
+    const PlayList* ActiveList() const;
+    int NextFromList(int fromTrackId);
     int m_shuffleIndex = 0;
 
     // Last-resort advance threshold (frames) used only if a track's length is
@@ -347,14 +587,9 @@ private:
     bool m_modControllingBgm = false; // true once the mod is the authority on the current track
     int m_anchorTrackId = 0;        // supported track id presented to the game (never a vs/old/sys id)
 
-    // Native audioManager BGM slot 0 (+0x118) state captured before we first
-    // deactivate it, so scene exit can restore it. The game's native Character
-    // Select BGM init needs this slot active; leaving it deactivated is what
-    // produces the red debug Character Select.
-    int m_origSlot0Active = 1;
-    int m_origSlot0State = 0;
-    bool m_audioSlot0Captured = false;
     std::chrono::steady_clock::time_point m_songStartTime;
+    bool m_clockPaused = false;
+    std::chrono::steady_clock::time_point m_clockPausedAt;
 
     // "Return to Character Select?" confirm-dialog handling: restore the anchor
     // track while the dialog is up (so the exit sees a selectable track), suspend

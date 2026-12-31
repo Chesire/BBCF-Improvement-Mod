@@ -36,6 +36,28 @@ namespace NetworkStallDiagnostics
 	void OnUpdate();
 	void OnFetchTickEnter(void* row);
 	void GetProfilePersistState(ProfilePersistState* out);
+
+	// Asks for a fresh user/login. Safe from any thread: the login itself only ever
+	// starts on the thread that ticks the web strategies, on its next tick. Subject to
+	// the same cooldown and per-window cap as the automatic re-login.
+	void RequestRelogin(const char* reason);
+
+	// Appends a line to DCodeIncidents.log (and the debug log), for subsystems that
+	// share this one's incident trail.
+	void IncidentLog(const char* fmt, ...);
+
+	// For the async result upload (src/Network/ResultUpload.cpp). Tick counts in ms, 0 = never.
+	ULONGLONG LastSessionRejectionMs();   // a tus/read or tus/write refused with param.status 3
+	ULONGLONG LastSignInOkMs();           // a (re-)login seen landing
+	unsigned SuccessfulTransfers();       // tus/read + tus/write answered ok, this process
+	uint64_t ConfirmedWrites();           // tus/write answered ok, this process
+
+	// True while a D-Code fetch is held for a re-login, and from its release until the
+	// re-fetch is back on the CUMSTask worker (2 s at most). The held slot stays "pending"
+	// only while the worker still carries its request: any other submit (a result upload)
+	// takes the worker, the slot's poll (0x00422E70) answers "done" and the game wipes the
+	// card. The result upload waits for this to clear.
+	bool DCodeFetchNeedsWorker();
 }
 
 // Plain-C thunk for the naked asm hook in hooks_bbcf.cpp.
