@@ -109,6 +109,7 @@ namespace ComboParser
 		}
 
 		bool inCombo = false;
+		std::string category; // from the last "category:" line; "" = none
 		int comboStartLine = 0;
 		int lineNumber = 0;
 		size_t pos = 0;
@@ -126,6 +127,16 @@ namespace ComboParser
 				continue;
 
 			std::string rest;
+			if (StartsWithKeyword(line, "category:", rest))
+			{
+				// Ends the combo before it, so steps written after it are not added to that one.
+				if (inCombo)
+					FinishCombo(outCombos, outIssues, comboStartLine);
+				inCombo = false;
+				category = rest;
+				continue;
+			}
+
 			if (StartsWithKeyword(line, "combo:", rest))
 			{
 				if (inCombo)
@@ -133,6 +144,7 @@ namespace ComboParser
 
 				Combo combo;
 				combo.name = rest.empty() ? "Combo " + std::to_string(outCombos.size() + 1) : rest;
+				combo.category = category;
 				outCombos.push_back(combo);
 				inCombo = true;
 				comboStartLine = lineNumber;
@@ -157,6 +169,7 @@ namespace ComboParser
 				outIssues.push_back({ lineNumber, "Steps before the first \"combo:\" line were put in a combo called \"Untitled\"." });
 				Combo combo;
 				combo.name = "Untitled";
+				combo.category = category;
 				outCombos.push_back(combo);
 				inCombo = true;
 				comboStartLine = lineNumber;
@@ -167,5 +180,32 @@ namespace ComboParser
 
 		if (inCombo)
 			FinishCombo(outCombos, outIssues, comboStartLine);
+	}
+
+	std::vector<ComboGroup> GroupByCategory(const std::vector<Combo>& combos)
+	{
+		std::vector<ComboGroup> groups;
+		groups.push_back(ComboGroup()); // no category; dropped below if empty
+		std::vector<std::string> keys(1);
+		for (size_t i = 0; i < combos.size(); ++i)
+		{
+			std::string key = combos[i].category;
+			for (char& c : key)
+				c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			size_t g = 0;
+			while (g < keys.size() && keys[g] != key)
+				++g;
+			if (g == keys.size())
+			{
+				ComboGroup group;
+				group.category = combos[i].category;
+				groups.push_back(group);
+				keys.push_back(key);
+			}
+			groups[g].combos.push_back(i);
+		}
+		if (groups.front().combos.empty())
+			groups.erase(groups.begin());
+		return groups;
 	}
 }

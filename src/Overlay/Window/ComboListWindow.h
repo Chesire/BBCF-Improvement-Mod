@@ -37,6 +37,9 @@ private:
 	void DrawMissingFile();
 	void DrawIssues();
 	void DrawSelector();
+	void DrawComboMenu();
+	void OpenCombo(int index);
+	std::vector<size_t> MenuOrder() const;
 	void UpdateTracker();
 	void DrawStatus();
 	void DrawSteps(const Combo& combo);
@@ -49,6 +52,8 @@ private:
 	ComboLibrary m_library;
 	int m_watchedSide = 0;      // 0 = P1, 1 = P2
 	int m_selectedCombo = 0;
+	bool m_choosing = true;     // showing the list of combos rather than one combo
+	ImGuiTextFilter m_filter;
 	int m_framesUntilPoll = 0;
 	bool m_oneLine = true;      // steps inline ("5A > 5B > 5C"); untick "One line" for a numbered list
 	bool m_showMoveNames = false;

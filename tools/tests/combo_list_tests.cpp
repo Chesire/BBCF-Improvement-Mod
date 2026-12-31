@@ -54,6 +54,29 @@ static void ParserTests()
 	c = Parse("combo: z\n5B > [Bomb] > dl. 5C > 3C(1)\n", &issues);
 	CHECK(c.size() == 1 && c[0].steps.size() == 4);
 	CHECK(c[0].steps[1].notation == "[Bomb]" && c[0].steps[2].notation == "dl. 5C" && c[0].steps[3].notation == "3C(1)");
+
+	// Categories: they apply to the combos after them, end the combo before them, and group
+	// case-insensitively in order of first appearance, uncategorised combos first.
+	c = Parse("combo: loose\n5A\n"
+		"category: Corner\ncombo: c1\n5B\n"
+		"Category: Midscreen\ncombo: m1\n5C\ncombo: m2\n2C\n"
+		"category: corner\ncombo: c2\n6A\n"
+		"category:\ncombo: loose2\n2A\n", &issues);
+	CHECK(c.size() == 6 && issues.empty());
+	CHECK(c[0].category.empty() && c[1].category == "Corner" && c[2].category == "Midscreen");
+	CHECK(c[3].category == "Midscreen" && c[4].category == "corner" && c[5].category.empty());
+	const std::vector<ComboGroup> groups = ComboParser::GroupByCategory(c);
+	CHECK(groups.size() == 3);
+	CHECK(groups[0].category.empty() && groups[0].combos.size() == 2 && groups[0].combos[0] == 0 && groups[0].combos[1] == 5);
+	CHECK(groups[1].category == "Corner" && groups[1].combos.size() == 2 && groups[1].combos[1] == 4);
+	CHECK(groups[2].category == "Midscreen" && groups[2].combos.size() == 2);
+	c = Parse("combo: x\n5A\ncombo: loose2\n2A\n", &issues);
+	CHECK(ComboParser::GroupByCategory(c).size() == 1);
+	CHECK(ComboParser::GroupByCategory(std::vector<Combo>()).empty());
+	// Steps right after a category line are not added to the combo before it.
+	c = Parse("combo: a\n5A\ncategory: B\n5B\n", &issues);
+	CHECK(c.size() == 2 && c[0].steps.size() == 1 && c[1].name == "Untitled" && c[1].category == "B");
+	CHECK(issues.size() == 1);
 }
 
 // A made-up character whose state names follow the real script's patterns: NmlAtk* normals

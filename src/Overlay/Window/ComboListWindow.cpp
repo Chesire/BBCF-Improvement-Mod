@@ -185,6 +185,8 @@ void ComboListWindow::SyncLibrary()
 	{
 		m_library.Load(charIndex);
 		m_selectedCombo = 0;
+		m_choosing = true; // a new character starts at its list of combos
+		m_filter.Clear();
 		m_framesUntilPoll = kPollIntervalFrames;
 	}
 	else if (--m_framesUntilPoll <= 0)
@@ -256,6 +258,17 @@ void ComboListWindow::DrawBody()
 	{
 		ImGui::Text("No combos in this file yet. Add a \"combo:\" line followed by its steps.");
 		ImGui::TextDisabled("%s", m_library.RelativePath().c_str());
+		return;
+	}
+
+	// One combo needs no list to pick from.
+	if (combos.size() == 1)
+		m_choosing = false;
+	if (m_choosing)
+	{
+		DrawComboMenu();
+		ImGui::Separator();
+		DrawTextSize();
 		return;
 	}
 
@@ -388,37 +401,129 @@ void ComboListWindow::DrawIssues()
 	ImGui::TreePop();
 }
 
+std::vector<size_t> ComboListWindow::MenuOrder() const
+{
+	std::vector<size_t> order;
+	for (const ComboGroup& group : ComboParser::GroupByCategory(m_library.Combos()))
+		order.insert(order.end(), group.combos.begin(), group.combos.end());
+	return order;
+}
+
+void ComboListWindow::OpenCombo(int index)
+{
+	m_selectedCombo = index;
+	m_choosing = false;
+	m_resolvedCombo = -1; // start tracking afresh, even when reopening the same combo
+}
+
+void ComboListWindow::DrawComboMenu()
+{
+	const std::vector<Combo>& combos = m_library.Combos();
+	const std::vector<ComboGroup> groups = ComboParser::GroupByCategory(combos);
+
+	ImGui::Text("Choose a combo");
+	ImGui::SameLine();
+	ImGui::TextDisabled("(%d)", static_cast<int>(combos.size()));
+	m_filter.Draw("Search##ComboListFilter", 220.0f * m_fontScale);
+
+	// Long lists scroll instead of growing the window off the screen.
+	const float lineHeight = ImGui::GetTextLineHeightWithSpacing();
+	ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, lineHeight), ImVec2(FLT_MAX, lineHeight * 16.0f));
+	if (ImGui::BeginChild("##ComboListMenu", ImVec2(kWrapWidth * m_fontScale, 0.0f), ImGuiChildFlags_AutoResizeY))
+	{
+		bool any = false;
+		for (size_t g = 0; g < groups.size(); ++g)
+		{
+			const ComboGroup& group = groups[g];
+			std::vector<size_t> shown;
+			for (size_t index : group.combos)
+			{
+				const std::string searchable = group.category + " " + combos[index].name;
+				if (m_filter.PassFilter(searchable.c_str()))
+					shown.push_back(index);
+			}
+			if (shown.empty())
+				continue;
+			any = true;
+
+			const bool hasHeader = !group.category.empty();
+			if (hasHeader)
+			{
+				ImGui::PushID(static_cast<int>(g));
+				if (m_filter.IsActive())
+					ImGui::SetNextItemOpen(true); // searching shows every match
+				const std::string label = group.category + " (" + std::to_string(shown.size()) + ")###group";
+				const bool open = ImGui::CollapsingHeader(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen);
+				ImGui::PopID();
+				if (!open)
+					continue;
+				ImGui::Indent();
+			}
+
+			for (size_t index : shown)
+			{
+				const Combo& combo = combos[index];
+				ImGui::PushID(static_cast<int>(index));
+				if (ImGui::Selectable(combo.name.c_str(), static_cast<int>(index) == m_selectedCombo))
+					OpenCombo(static_cast<int>(index));
+				if (ImGui::IsItemHovered())
+				{
+					// A preview of the route, so similar names can be told apart.
+					std::string route;
+					for (const ComboStep& step : combo.steps)
+						route += (route.empty() ? "" : " > ") + step.notation;
+					ImGui::BeginTooltip();
+					ImGui::PushTextWrapPos(kWrapWidth * m_fontScale);
+					for (const std::string& note : combo.notes)
+						ImGui::TextDisabled("%s", note.c_str());
+					ImGui::TextUnformatted(route.c_str());
+					ImGui::PopTextWrapPos();
+					ImGui::EndTooltip();
+				}
+				ImGui::PopID();
+			}
+
+			if (hasHeader)
+				ImGui::Unindent();
+		}
+		if (!any)
+			ImGui::TextDisabled("No combos match.");
+	}
+	ImGui::EndChild();
+}
+
 void ComboListWindow::DrawSelector()
 {
 	const std::vector<Combo>& combos = m_library.Combos();
-	const int count = static_cast<int>(combos.size());
+	const std::vector<size_t> order = MenuOrder();
+	const int count = static_cast<int>(order.size());
+	int position = 0;
+	while (position < count && static_cast<int>(order[position]) != m_selectedCombo)
+		++position;
 
-	if (ImGui::ArrowButton("##ComboListPrev", ImGuiDir_Left))
-		m_selectedCombo = (m_selectedCombo + count - 1) % count;
-	ImGui::SameLine();
-
-	ImGui::SetNextItemWidth(220.0f * m_fontScale);
-	if (ImGui::BeginCombo("##ComboListPicker", combos[m_selectedCombo].name.c_str()))
+	if (count > 1)
 	{
-		for (int i = 0; i < count; ++i)
-		{
-			ImGui::PushID(i);
-			const bool selected = i == m_selectedCombo;
-			if (ImGui::Selectable(combos[i].name.c_str(), selected))
-				m_selectedCombo = i;
-			if (selected)
-				ImGui::SetItemDefaultFocus();
-			ImGui::PopID();
-		}
-		ImGui::EndCombo();
+		if (ImGui::SmallButton("Combos"))
+			m_choosing = true;
+		ImGui::ShowHelpMarkerSameLine("Back to the list of combos. The arrows step through them in the list's order.");
+		ImGui::SameLine();
 	}
 
+	if (ImGui::ArrowButton("##ComboListPrev", ImGuiDir_Left))
+		OpenCombo(static_cast<int>(order[(position + count - 1) % count]));
 	ImGui::SameLine();
 	if (ImGui::ArrowButton("##ComboListNext", ImGuiDir_Right))
-		m_selectedCombo = (m_selectedCombo + 1) % count;
-
+		OpenCombo(static_cast<int>(order[(position + 1) % count]));
 	ImGui::SameLine();
-	ImGui::TextDisabled("%d/%d", m_selectedCombo + 1, count);
+	ImGui::TextDisabled("%d/%d", position + 1, count);
+
+	const Combo& combo = combos[m_selectedCombo];
+	if (!combo.category.empty())
+	{
+		ImGui::TextDisabled("%s:", combo.category.c_str());
+		ImGui::SameLine();
+	}
+	ImGui::Text("%s", combo.name.c_str());
 }
 
 void ComboListWindow::DrawSteps(const Combo& combo)

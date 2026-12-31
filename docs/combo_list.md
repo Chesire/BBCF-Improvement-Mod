@@ -22,15 +22,19 @@ keep it open in a text editor while you practise.
 
 ```
 # Lines starting with # are comments.
+category: Midscreen
 combo: Midscreen BnB
 note: Shown under the combo name.
 5B > 5C > 2C
 6A > 236D
 
+category: Corner
 combo: Corner route
 j.5C > 5C > [6D] > dl.2C > 3C(1) > 236A
 ```
 
+- `category: <name>` puts the combos after it in that category, until the next `category:`
+  line (`category:` on its own goes back to none). Optional; the window's list groups by it.
 - `combo: <name>` starts a new combo.
 - `note: <text>` adds a line of notes to the current combo.
 - Any other line is one or more steps separated by `>` (`->` works too). A combo can
@@ -38,6 +42,14 @@ j.5C > 5C > [6D] > dl.2C > 3C(1) > 236A
 - Keywords are case-insensitive. CRLF line endings and a UTF-8 BOM are fine.
 - Steps written before the first `combo:` line go in a combo called "Untitled", and a
   combo with no steps is skipped. Both show up as warnings at the top of the window.
+
+## Choosing a combo
+
+The window opens on a list of the character's combos: those without a category first, then
+one folding group per `category:`. The search box matches combo and category names. Hovering
+a combo shows its route; clicking opens it. **Combos** goes back to the list, and the arrows
+step through combos in the list's order. A file with a single combo opens straight on it,
+and changing character goes back to the list.
 
 ## Ticking steps off
 
