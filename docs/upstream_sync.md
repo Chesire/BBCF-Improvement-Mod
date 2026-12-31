@@ -5,16 +5,28 @@ This repository is a fork of `HaiKamDesu/BBCF-Improvement-Mod`. The **Sync upstr
 **Actions > Sync upstream > Run workflow**.
 
 - **Nothing new:** it does nothing.
-- **New commits that merge cleanly:** it pushes them to `chore/sync-upstream`, opens a PR and
-  starts the build on that branch. The PR lists the commits, the files both sides changed, and
-  web addresses that are new to the code. If a sync PR is already open, it adds to that one,
+- **New commits that merge cleanly:** it pushes them to `chore/sync-upstream` and opens a PR.
+  The PR lists the commits, changed build files, the files both sides changed, and web
+  addresses that are new to the code. If a sync PR is already open, it adds to that one,
   keeping anything you pushed to the branch.
 - **Conflicts:** nothing is pushed. The run fails, and its summary names the files. If the
   repository has Issues turned on, it also opens an issue.
 
 `master` never changes until you merge the PR.
 
+## Building a sync PR
+
+A build runs scripts that come with the code (`tools/*.ps1`, commands in the `.vcxproj`), so
+nothing builds on `chore/sync-upstream` by itself, not even after a push made by hand. Look
+through the changes first, then use **Actions > Build > Run workflow** and pick that branch.
+Pushing more commits does not build them either: look at what is new and start it again.
+
+The build has a read-only token and a throwaway machine. What it produces is a DLL that runs on
+your own PC, so that is the part worth being careful about.
+
 ## Merging a sync PR
+
+Merging builds `master` automatically, so only merge what you would be happy to build.
 
 Use **Create a merge commit**. Squash and rebase drop the link to upstream's history, so the
 next sync would bring the same commits, and the same conflicts, back.

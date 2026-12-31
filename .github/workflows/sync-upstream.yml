@@ -12,7 +12,6 @@ permissions:
   contents: write       # push the sync branch
   pull-requests: write  # open or update the PR
   issues: write         # report conflicts, if Issues are turned on
-  actions: write        # start the build on the sync branch
 
 concurrency:
   group: sync-upstream
@@ -29,8 +28,8 @@ jobs:
           fetch-depth: 0
 
       # This job can write to the repository, so it only merges and never runs anything from
-      # upstream: the script is copied out before the merge can touch it, and the build runs
-      # as its own workflow with a read-only token.
+      # upstream: the script is copied out before the merge can touch it, and the build is
+      # started by hand once someone has looked at the changes.
       - name: Merge upstream and open a PR
         env:
           GH_TOKEN: ${{ github.token }}

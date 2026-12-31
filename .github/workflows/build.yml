@@ -3,8 +3,13 @@ name: Build
 # Builds dinput8.dll (Release|Win32) on every push so the mod can be tested without a
 # Windows machine. The built DLL is attached to each run as the "BBCF_IM-Release-<sha>"
 # artifact (Actions tab > the run > Artifacts).
+#
+# Not on the upstream sync branch: a build runs scripts from the code it builds, so upstream's
+# changes are looked at first and the build started by hand (docs/upstream_sync.md).
 on:
   push:
+    branches: ['**', '!chore/sync-upstream']
+    tags: ['**']
   workflow_dispatch:
 
 permissions:

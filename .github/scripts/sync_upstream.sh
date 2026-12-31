@@ -79,6 +79,8 @@ git log --no-merges --date=short --format='%h %ad %s' "$base..$upstream" > "$wor
 git diff --name-only --no-renames "$fork_point" "$upstream" | sort > "$work/theirs"
 git diff --name-only --no-renames "$fork_point" "$base" | sort > "$work/ours"
 comm -12 "$work/ours" "$work/theirs" > "$work/both"
+# Files that decide what a build runs, as opposed to what it compiles.
+grep -iE '\.(sln|vcxproj|props|targets|ps1|psm1|bat|cmd|exe|dll|lib)$|^\.github/' "$work/theirs" > "$work/build_files" || true
 
 # The sync branch may hold conflict fixes made by hand, with or without an open PR, so it is
 # only ever added to. Once everything in it has reached the base branch it starts again from
@@ -129,7 +131,21 @@ comm -23 "$work/new_urls" "$work/old_urls" > "$work/urls"
 	echo
 	echo "**Merge with \"Create a merge commit\", not squash or rebase.** Those drop the link to upstream's history, so every later sync would bring the same commits and conflicts back."
 	echo
-	echo "A merge without conflicts can still be wrong. Before merging, check that the **Build** run on this branch passed and try the build in-game."
+	echo "**The build has not run.** It runs scripts from this code, so it waits for you:"
+	echo
+	echo "1. Look through the changes, starting with the build files and web addresses below."
+	echo "2. If they look fine, open [**Build**]($SERVER/$GITHUB_REPOSITORY/actions/workflows/build.yml), press **Run workflow** and pick the \`$SYNC_BRANCH\` branch."
+	echo "3. When it passes, try the build in-game, then merge. Merging also builds \`$BASE_BRANCH\`, so do not merge anything you would not build."
+	echo
+	echo "### Build files changed"
+	echo
+	if [ -s "$work/build_files" ]; then
+		echo "Upstream changed these scripts, project files or binaries. They can run commands during a build, or end up in it as they are."
+		echo
+		code_block "$work/build_files"
+	else
+		echo "None."
+	fi
 	echo
 	echo "### Changed on both sides"
 	echo
@@ -189,6 +205,5 @@ elif ! gh pr create -R "$GITHUB_REPOSITORY" --head "$SYNC_BRANCH" --base "$BASE_
 	needs_a_hand "$work/report" "The PR could not be opened."
 fi
 
-# Pushes made with the workflow's own token do not start other workflows, so ask for the build.
-gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref "$SYNC_BRANCH"
+# The build is left for a person to start: it runs scripts from the code it builds.
 close_issue
