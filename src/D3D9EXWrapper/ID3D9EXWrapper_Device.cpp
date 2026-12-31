@@ -1,9 +1,26 @@
+#include "Game/DefaultSelections.h"
+#include "Hooks/hooks_detours.h"
+#include "D3D9EXWrapper/ScreenScaling.h"
+#include "Game/GameDisplayOptions.h"
+#include "Game/ReplayAi/BotFarm.h"
+#include "Game/ReplayFiles/ReplayLibrary.h"
+#include "Game/ReplayFiles/ReplayLinks.h"
 #include "ID3D9EXWrapper_Device.h"
+#include "Game/NetplayArenaKeeper.h"
 
+#include "Core/Automation.h"
+#include "Core/OfflineMode.h"
+#include "Game/ReplayAi/ReplaySim.h"
+#include "Game/ReplayAi/BotBuilder.h"
+#include "Game/ReplayAi/BotRuntime.h"
+#include "Core/ExitDiagnostics.h"
 #include "Core/interfaces.h"
 #include "Core/logger.h"
 #include "Game/FrameStallDiagnostics.h"
+#include "Game/HatRenderer.h"
 #include "Game/MatchState.h"
+#include "Game/PerformanceMonitor.h"
+#include "Audio/AudioTimingDiag.h"
 #include "Hooks/hooks_bbcf.h"
 #include "Hooks/HookManager.h"
 #include "Hooks/hooks_customGameModes.h"
@@ -11,6 +28,7 @@
 #include "Hooks/hooks_system_input.h"
 #include "Overlay/WindowManager.h"
 #include "Overlay/Window/ScrWindow.h"
+#include "Palette/PaletteSlots.h"
 
 #include <steam_api.h>
 
@@ -34,6 +52,8 @@ Direct3DDevice9ExWrapper::Direct3DDevice9ExWrapper(IDirect3DDevice9Ex** ppReturn
 	placeHooks_bbcf();
 	placeHooks_palette();
 	placeHooks_CustomGameModes();
+	// After every signature scan, so none of them can ever see the bytes it writes.
+	PaletteSlots::ApplyAtBoot();
 	HookManager::LogScanSummary("hook placement");
 }
 
@@ -74,7 +94,9 @@ ULONG APIENTRY Direct3DDevice9ExWrapper::Release()
 HRESULT APIENTRY Direct3DDevice9ExWrapper::TestCooperativeLevel()
 {
 	LOG(7, "TestCooperativeLevel\n");
-	return m_Direct3DDevice9Ex->TestCooperativeLevel();
+	const HRESULT hr = m_Direct3DDevice9Ex->TestCooperativeLevel();
+	ExitDiagnostics::OnDeviceCall("TestCooperativeLevel", hr);
+	return hr;
 }
 
 UINT APIENTRY Direct3DDevice9ExWrapper::GetAvailableTextureMem()
@@ -166,16 +188,41 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::Reset(D3DPRESENT_PARAMETERS* pPresent
 
 	LOG(7, "Reset\n");
 	Settings::applySettingsIni(pPresentationParameters);
-	return m_Direct3DDevice9Ex->Reset(pPresentationParameters);
+	const HRESULT hr = m_Direct3DDevice9Ex->Reset(pPresentationParameters);
+	ExitDiagnostics::OnDeviceReset("Reset", hr);
+	return hr;
+}
+
+// The copy of the game a bot build is watched in runs its frames uncapped while a battle
+// loads; showing each of them kept the Steam overlay and the display driver busy for
+// nothing. During a build the screen is updated 60 times a second at most.
+static bool BuildPresentTooSoon()
+{
+	if (!BotBuilder::Busy())
+		return false;
+	static ULONGLONG last = 0;
+	const ULONGLONG now = GetTickCount64();
+	if (now - last < 16)
+		return true;
+	last = now;
+	return false;
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::Present(CONST RECT* pSourceRect, CONST RECT* pDestRect, HWND hDestWindowOverride, CONST RGNDATA* pDirtyRegion)
 {
 	LOG(7, "Present\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;   // a hidden Replay AI worker shows nothing
+	if (BuildPresentTooSoon())
+		return D3D_OK;
 	// Timed so vsync/driver waiting can be separated from the rest of the
 	// frame in FrameStallIncidents.log - see FrameStallDiagnostics.h.
 	FrameStallDiagnostics::ScopedSection section(FrameStallDiagnostics::Section_Present);
-	return m_Direct3DDevice9Ex->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
+	const HRESULT hr = m_Direct3DDevice9Ex->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
+	HatRenderer::OnPresent();
+	PerformanceMonitor::OnPresentDone();
+	ExitDiagnostics::OnPresentResult("Present", hr);
+	return hr;
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::GetBackBuffer(UINT iSwapChain, UINT iBackBuffer, D3DBACKBUFFER_TYPE Type, IDirect3DSurface9** ppBackBuffer)
@@ -211,7 +258,25 @@ void APIENTRY Direct3DDevice9ExWrapper::GetGammaRamp(UINT iSwapChaiTn, D3DGAMMAR
 HRESULT APIENTRY Direct3DDevice9ExWrapper::CreateTexture(UINT Width, UINT Height, UINT Levels, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DTexture9** ppTexture, HANDLE* pSharedHandle)
 {
 	LOG(7, "CreateTexture %u %u %u\n", Width, Height, Levels);
-	return m_Direct3DDevice9Ex->CreateTexture(Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle);
+	HRESULT hr = m_Direct3DDevice9Ex->CreateTexture(Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle);
+	// Out of room in the 32-bit address space. The game stores the failed texture and later
+	// dereferences it (the character select glyph atlas, BBCF.exe+0x4c90f), so give back
+	// the mod's own address-space reserve and try once more before it gets to.
+	if (hr == E_OUTOFMEMORY || hr == D3DERR_OUTOFVIDEOMEMORY)
+	{
+		char what[96];
+		snprintf(what, sizeof(what), "A %ux%u texture (pool %d)", Width, Height, (int)Pool);
+		if (ReleaseNetplayArenaReserve(what))
+		{
+			hr = m_Direct3DDevice9Ex->CreateTexture(Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle);
+			LOG(0, "[D3D] %s %s after the release (hr=0x%08lX)\n", what, SUCCEEDED(hr) ? "created" : "still failed", (unsigned long)hr);
+		}
+		else
+		{
+			LOG(0, "[D3D] %s could not be created: out of memory (hr=0x%08lX)\n", what, (unsigned long)hr);
+		}
+	}
+	return hr;
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::CreateVolumeTexture(UINT Width, UINT Height, UINT Depth, UINT Levels, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DVolumeTexture9** ppVolumeTexture, HANDLE* pSharedHandle)
@@ -277,6 +342,11 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::GetFrontBufferData(UINT iSwapChain, I
 HRESULT APIENTRY Direct3DDevice9ExWrapper::StretchRect(IDirect3DSurface9* pSourceSurface, CONST RECT* pSourceRect, IDirect3DSurface9* pDestSurface, CONST RECT* pDestRect, D3DTEXTUREFILTERTYPE Filter)
 {
 	LOG(7, "StretchRect\n");
+	{
+		HRESULT scaledHr = D3D_OK;
+		if (ScreenScaling::StretchRect(m_Direct3DDevice9Ex, pSourceSurface, pSourceRect, pDestSurface, pDestRect, Filter, scaledHr))
+			return scaledHr;
+	}
 
 	if (pSourceRect)
 	{
@@ -354,6 +424,7 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::GetDepthStencilSurface(IDirect3DSurfa
 HRESULT APIENTRY Direct3DDevice9ExWrapper::BeginScene()
 {
 	LOG(7, "BeginScene\n");
+	HatRenderer::OnBeginScene();   // the frame is recorded, nothing drawn yet: character select hats
 	return m_Direct3DDevice9Ex->BeginScene();
 }
 
@@ -367,6 +438,17 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::EndScene()
 		LOG(1, "[EndSceneProbe] before MatchState::OnUpdate budget=%d\n", s_endSceneProbeBudget);
 	}
 	FrameStallDiagnostics::OnFrameBegin();
+	PerformanceMonitor::OnEndSceneBegin();
+	Automation::OnFrame();
+	OfflineMode::OnFrame();
+	ReplaySim::OnFrame();
+	InstallSharedFileReadHook();
+	ReplayLibrary::Tick();
+	ReplayLinks::Tick();
+	GameDisplayOptions::Tick();      // display options applied / saved the way the game's menu does
+	BotBuilder::WorkerOnFrame();
+	BotBuilder::OnFrame();
+	BotRuntime::OnFrame();
 	{
 		FrameStallDiagnostics::ScopedSection section(FrameStallDiagnostics::Section_MatchState);
 		MatchState::OnUpdate();
@@ -380,6 +462,12 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::EndScene()
 		// of drawing the old States window. Their controls now live on mod-menu pages, so
 		// they are pumped here instead of dying whenever the menu is closed.
 		ScrWindow::Tick();
+		DefaultSelections::Tick();
+		// PC performance panel: folds its frame/rollback timings into a report twice a
+		// second and exchanges it with the opponent. One compare on the other frames.
+		PerformanceMonitor::Tick();
+		// LogAudioTiming: one settings read per frame when off.
+		AudioTimingDiag::OnRenderFrame();
 	}
 	if (s_endSceneProbeBudget > 0)
 	{
@@ -396,12 +484,18 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::EndScene()
 		--s_endSceneProbeBudget;
 	}
 
-	return m_Direct3DDevice9Ex->EndScene();
+	const HRESULT hr = m_Direct3DDevice9Ex->EndScene();
+	// The end of the frame's CPU work (the game's limiter and Present come next). See
+	// src/Game/PerformanceMonitor.h for why this is the right edge.
+	PerformanceMonitor::OnEndSceneDone();
+	return hr;
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::Clear(DWORD Count, CONST D3DRECT* pRects, DWORD Flags, D3DCOLOR Color, float Z, DWORD Stencil)
 {
 	LOG(7, "Clear\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;
 	return m_Direct3DDevice9Ex->Clear(Count, pRects, Flags, Color, Z, Stencil);
 }
 
@@ -543,6 +637,8 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::GetTexture(DWORD Stage, IDirect3DBase
 HRESULT APIENTRY Direct3DDevice9ExWrapper::SetTexture(DWORD Stage, IDirect3DBaseTexture9* pTexture)
 {
 	LOG(7, "SetTexture 0x%p\n", pTexture);
+	if (HatRenderer::Intercepting())
+		HatRenderer::OnSetTexture(Stage, pTexture);
 	return m_Direct3DDevice9Ex->SetTexture(Stage, pTexture);
 }
 
@@ -649,25 +745,45 @@ float APIENTRY Direct3DDevice9ExWrapper::GetNPatchMode()
 HRESULT APIENTRY Direct3DDevice9ExWrapper::DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount)
 {
 	LOG(7, "DrawPrimitive\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;
+	if (HatRenderer::Intercepting())
+		return HatRenderer::DrawPrimitive(m_Direct3DDevice9Ex, PrimitiveType, StartVertex, PrimitiveCount);
+	if (HatRenderer::Auditing())
+		HatRenderer::AuditDraw(m_Direct3DDevice9Ex, PrimitiveCount);
 	return m_Direct3DDevice9Ex->DrawPrimitive(PrimitiveType, StartVertex, PrimitiveCount);
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::DrawIndexedPrimitive(D3DPRIMITIVETYPE PrimitiveType, INT BaseVertexIndex, UINT MinVertexIndex, UINT NumVertices, UINT startIndex, UINT primCount)
 {
 	LOG(7, "DrawIndexedPrimitive\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;
 	Settings::savedSettings.isFiltering = true;
+	if (HatRenderer::Intercepting())
+		return HatRenderer::DrawIndexedPrimitive(m_Direct3DDevice9Ex, PrimitiveType, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
+	if (HatRenderer::Auditing())
+		HatRenderer::AuditDraw(m_Direct3DDevice9Ex, primCount);
 	return m_Direct3DDevice9Ex->DrawIndexedPrimitive(PrimitiveType, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::DrawPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount, CONST void* pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
 	LOG(7, "DrawPrimitiveUP\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;
+	if (HatRenderer::Auditing())
+		HatRenderer::AuditDraw(m_Direct3DDevice9Ex, PrimitiveCount);
 	return m_Direct3DDevice9Ex->DrawPrimitiveUP(PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT MinVertexIndex, UINT NumVertices, UINT PrimitiveCount, CONST void* pIndexData, D3DFORMAT IndexDataFormat, CONST void* pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
 	LOG(7, "DrawIndexedPrimitiveUP\n");
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;
+	if (HatRenderer::Auditing())
+		HatRenderer::AuditDraw(m_Direct3DDevice9Ex, PrimitiveCount);
 	return m_Direct3DDevice9Ex->DrawIndexedPrimitiveUP(PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
 }
 
@@ -898,9 +1014,17 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::ComposeRects(IDirect3DSurface9* pSrc,
 HRESULT APIENTRY Direct3DDevice9ExWrapper::PresentEx(CONST RECT* pSourceRect, CONST RECT* pDestRect, HWND hDestWindowOverride, CONST RGNDATA* pDirtyRegion, DWORD dwFlags)
 {
 	LOG(7, "PresentEx 0x%p 0x%p\n", pSourceRect, pDestRect);
+	if (BotFarm::Headless() || BotBuilder::FastFrames())
+		return D3D_OK;   // a hidden Replay AI worker shows nothing
+	if (BuildPresentTooSoon())
+		return D3D_OK;
 	// Same accounting as Present() above; BBCF uses the Ex path in practice.
 	FrameStallDiagnostics::ScopedSection section(FrameStallDiagnostics::Section_Present);
-	return m_Direct3DDevice9Ex->PresentEx(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion, dwFlags);
+	const HRESULT hr = m_Direct3DDevice9Ex->PresentEx(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion, dwFlags);
+	HatRenderer::OnPresent();
+	PerformanceMonitor::OnPresentDone();
+	ExitDiagnostics::OnPresentResult("PresentEx", hr);
+	return hr;
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::GetGPUThreadPriority(INT* pPriority)
@@ -942,7 +1066,11 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::GetMaximumFrameLatency(UINT* pMaxLate
 HRESULT APIENTRY Direct3DDevice9ExWrapper::CheckDeviceState(HWND hDestinationWindow)
 {
 	LOG(7, "CheckDeviceState\n");
-	return m_Direct3DDevice9Ex->CheckDeviceState(hDestinationWindow);
+	if (BotFarm::Headless())
+		return S_OK;   // the null device has no window state to ask about (d3d9 faults if asked)
+	const HRESULT hr = m_Direct3DDevice9Ex->CheckDeviceState(hDestinationWindow);
+	ExitDiagnostics::OnDeviceCall("CheckDeviceState", hr);
+	return hr;
 }
 
 HRESULT APIENTRY Direct3DDevice9ExWrapper::CreateRenderTargetEx(UINT Width, UINT Height, D3DFORMAT Format, D3DMULTISAMPLE_TYPE MultiSample, DWORD MultisampleQuality, BOOL Lockable, IDirect3DSurface9** ppSurface, HANDLE* pSharedHandle, DWORD Usage)
@@ -1020,6 +1148,7 @@ HRESULT APIENTRY Direct3DDevice9ExWrapper::ResetEx(D3DPRESENT_PARAMETERS* pPrese
 	WindowManager::GetInstance().InvalidateDeviceObjects();
 
 	HRESULT ret = m_Direct3DDevice9Ex->ResetEx(pPresentationParameters, pFullscreenDisplayMode);
+	ExitDiagnostics::OnDeviceReset("ResetEx", ret);
 
 	WindowManager::GetInstance().CreateDeviceObjects();
 

@@ -12,6 +12,11 @@ namespace ImGui
 	IMGUI_API bool IsVirtualKeyPressed(int virtualKey, bool repeat = true);
 	IMGUI_API bool IsVirtualKeyDown(int virtualKey);
 
+	// A search box match that also ignores spaces: "4gb" finds "4 GB mode", "framebar" finds
+	// "frame bar" (Tornillo 12-21: searching 4gb found nothing). Falls back to plain PassFilter
+	// for the filter's own syntax (commas, "-exclude").
+	IMGUI_API bool PassFilterLoose(const ImGuiTextFilter& filter, const char* text);
+
 	// Faux bold. No bold face is bundled and neither stb_truetype nor ImGui synthesizes weight,
 	// so bold is an overdraw whose offset scales with the current font size (a fixed 1px reads
 	// as bold at body size and as nothing at heading size).
@@ -50,6 +55,11 @@ namespace ImGui
 	IMGUI_API float CheckboxWidth(const char* label);
 	IMGUI_API float HelpMarkerWidth();
 	IMGUI_API void ShowHelpMarkerSameLine(const char* desc);
+	// While pushed, help markers draw no "(?)" and become the previous item's hover tooltip.
+	IMGUI_API void PushHelpMarkersAsHover();
+	IMGUI_API void PopHelpMarkersAsHover();
+	IMGUI_API int SuspendHelpMarkersAsHover();
+	IMGUI_API void ResumeHelpMarkersAsHover(int previous);
 
 	/* Wrapping variants of the coloured/disabled text calls. Plain TextDisabled and
 	   TextColored do NOT wrap, so a long sentence runs off the side of the window and

@@ -15,7 +15,8 @@ public:
 	// Must run before the first frame, which is when that file is parsed.
 	static void RegisterLayoutSettings();
 
-	void DrawOpenButton();
+	// Opens the manager; call from the same window that calls DrawModal.
+	void Open();
 	void DrawModal();
 
 private:
@@ -43,7 +44,8 @@ private:
 	void DrawCellLabel(const std::string& name, const ImVec2& cursor,
 		float cellWidth, float spriteHeight, float labelHeight);
 	void DrawDetailPanel();
-	void DrawSlotCombo(CharacterGroup& group, PaletteRow& row);
+	// width: as PushItemWidth (-1 = to the right edge).
+	void DrawSlotCombo(CharacterGroup& group, PaletteRow& row, float width = -1.0f);
 	void ExportPalette(const CharacterGroup& group, const PaletteRow& row, bool asPng);
 	void DrawImportButton();
 	void ConsumeFinishedFileDialog();
@@ -54,6 +56,13 @@ private:
 	void DrawImportCharSelectModal();
 	void DeletePalette(int charIndex, const std::string& palName);
 	void DrawDeleteConfirmModal();
+	// Renames a palette in place: its file and companion files, the name stored inside the
+	// .cfpl, and its color slots in palettes.ini (saved and draft). Returns an error to show, or "".
+	std::string RenamePalette(int charIndex, const std::string& oldName, const std::string& newName);
+	void DrawRenameModal();
+	// The actions a palette cell's right-click menu and the detail panel share.
+	void RequestRename(int charIndex, const std::string& palName);
+	void RequestDelete(int charIndex, const std::string& palName);
 
 	std::vector<CharacterGroup> m_groups;
 	// Which character's grid is showing, and which cell in it is selected. Indices into
@@ -66,6 +75,8 @@ private:
 	// Mirrors AllowPaletteDownloads: -1 unset, 0 deny, 1 allow. Stays -1 until
 	// the user actually touches the checkbox so an untouched Save keeps "unset".
 	int m_draftAllowDownloads = -1;
+	// Draft PaletteSlotCount (24, 48 or 100). Read at boot, so saving a change restarts the game.
+	int m_draftSlotCount = 24;
 	ImGuiTextFilter m_filter;
 
 	// Pending .hpl / character-less PNG imports waiting for the user to pick a character
@@ -83,6 +94,13 @@ private:
 	int m_pendingDeleteCharIndex = 0;
 	bool m_openDeleteConfirm = false;
 
+	// Pending rename (Rename... in the detail panel or a cell's right-click menu).
+	std::string m_pendingRenamePalName;
+	int m_pendingRenameCharIndex = 0;
+	bool m_openRename = false;
+	char m_renameBuf[IMPL_PALNAME_LENGTH] = {};
+	std::string m_renameError;
+
 	PaletteEditorModal m_editor;
 
 	// The overlay hotkey hides this with the rest of the overlay, and ImGui closes the
@@ -92,6 +110,13 @@ private:
 
 	// The block list manager.
 	void DrawBlockedModal();
+	// Footer row: the PaletteSlotCount picker. True when the draft differs from settings.ini.
+	bool DrawSlotCountRow();
+	static int SavedSlotCount();
 	bool m_openBlocked = false;
-	char m_blockSteamIdInput[32] = {};
+	void DrawBlockLookup();
+	char m_blockLookup[256] = {};   // name, past name, SteamID64 or Steam profile link
+	std::string m_blockLookupTyped;
+	double m_blockLookupTypedAt = 0.0;
+	int m_blockedTab = 0; // 0 palettes, 1 players
 };

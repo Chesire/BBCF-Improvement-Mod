@@ -3,6 +3,9 @@
 #endif
 
 #include "crashdump.h"
+#include "Game/ReplayAi/BotFarm.h"
+
+#include "ExitDiagnostics.h"
 
 #include "Settings.h"
 #include "info.h"
@@ -11,6 +14,7 @@
 #include <algorithm>
 #include <codecvt>
 #include <atomic>
+#include <csignal>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -146,12 +150,31 @@ namespace
                 return JoinPath(exeDir, L"BBCF_IM\\CrashReports");
         }
 
+        // Plain CreateDirectoryW, one level at a time. SHCreateDirectoryExW initialises COM,
+        // and a bundle is often written while the main thread is stuck holding COM's lock
+        // (2026-10-09: the close-hang watchdog waited on it forever inside CoUninitialize,
+        // so the process it was meant to end stayed alive).
         void EnsureDirectory(const std::wstring& path)
         {
-                const int result = SHCreateDirectoryExW(nullptr, path.c_str(), nullptr);
-                if (result != ERROR_SUCCESS && result != ERROR_ALREADY_EXISTS && result != ERROR_FILE_EXISTS)
+                for (size_t i = 0; i <= path.size(); ++i)
                 {
-                        CrashProgress("[Crash] Failed to ensure directory %s (err=%d)\n", ToUtf8(path).c_str(), result);
+                        if (i != path.size() && path[i] != L'\\' && path[i] != L'/')
+                        {
+                                continue;
+                        }
+                        if (i == 0 || (i == 2 && path[1] == L':'))
+                        {
+                                continue; // root of a drive or of a UNC/relative path
+                        }
+                        const std::wstring prefix = path.substr(0, i);
+                        if (!CreateDirectoryW(prefix.c_str(), nullptr))
+                        {
+                                const DWORD error = GetLastError();
+                                if (error != ERROR_ALREADY_EXISTS && error != ERROR_ACCESS_DENIED && i == path.size())
+                                {
+                                        CrashProgress("[Crash] Failed to ensure directory %s (err=%lu)\n", ToUtf8(path).c_str(), error);
+                                }
+                        }
                 }
         }
 
@@ -660,7 +683,14 @@ namespace
                 }
 
                 const CONTEXT& c = *ExPtr->ContextRecord;
-                oss << "\nRegisters (faulting thread " << GetCurrentThreadId() << "):\n";
+                // The report is usually written by the reporter thread, so the current
+                // thread is not the one that faulted. Printing GetCurrentThreadId() here named
+                // the reporter as "the faulting thread" in every off-thread report.
+                const DWORD faultingThread = g_faultingThreadId.load();
+                oss << "\nRegisters (faulting thread "
+                    << (faultingThread != 0 ? faultingThread : GetCurrentThreadId())
+                    << (faultingThread != 0 && faultingThread == ExitDiagnostics::MainThreadId() ? ", the main thread" : "")
+                    << "):\n";
 #if defined(_M_IX86)
                 oss << "  eax=" << Hex32(c.Eax) << " ebx=" << Hex32(c.Ebx)
                     << " ecx=" << Hex32(c.Ecx) << " edx=" << Hex32(c.Edx) << "\n";
@@ -674,6 +704,19 @@ namespace
                 // what a 'ret' that consumed a saved register instead of the
                 // return address leaves behind. Worth naming, because that
                 // shipped twice.
+                // A 32-bit process always runs with cs=0x23 (0x1B on native 32-bit Windows).
+                // Anything else means the record itself is not a real register snapshot -
+                // seen from a Windows-on-ARM machine, where BBCF runs under x86 emulation and
+                // the context came back with cs=ss=0x3A64 and every GPR zero. The stack
+                // below is walked from this record, so it has to be read with that in mind.
+                if ((c.SegCs & 0xFFFF) != 0x23 && (c.SegCs & 0xFFFF) != 0x1B)
+                {
+                        oss << "  Note: this register block is not a valid x86 context (cs should be 0x23), so\n"
+                               "        treat the registers and the walked stack below as unreliable. Seen under\n"
+                               "        x86 emulation on ARM64 - check the Host line. The dump's own thread list\n"
+                               "        is still accurate.\n";
+                }
+
                 if (c.Ebp != 0 && c.Esp > c.Ebp)
                 {
                         oss << "  Note: esp is above ebp, so the frame was already unwound at the point of the\n"
@@ -719,6 +762,268 @@ namespace
                 }
         }
 
+        // What the machine really is. BBCF is a 32-bit process, so IsWow64Process alone
+        // cannot tell x64 from ARM64, and on ARM64 the game runs under x86 emulation -
+        // which changes what a garbled register block or an odd timing race means.
+        std::string DescribeHost()
+        {
+                using IsWow64Process2_t = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+                const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+                const auto isWow64Process2 = kernel32
+                        ? reinterpret_cast<IsWow64Process2_t>(GetProcAddress(kernel32, "IsWow64Process2"))
+                        : nullptr;
+                if (isWow64Process2 != nullptr)
+                {
+                        USHORT processMachine = 0;
+                        USHORT nativeMachine = 0;
+                        if (isWow64Process2(GetCurrentProcess(), &processMachine, &nativeMachine))
+                        {
+                                switch (nativeMachine)
+                                {
+                                case 0xAA64: return "ARM64 Windows - BBCF runs under x86 emulation";
+                                case 0x8664: return "x64 Windows (WOW64)";
+                                case 0x014C: return "32-bit x86 Windows";
+                                default:
+                                {
+                                        char text[64];
+                                        sprintf_s(text, "native machine 0x%04X", nativeMachine);
+                                        return text;
+                                }
+                                }
+                        }
+                }
+
+                BOOL isWow64 = FALSE;
+                IsWow64Process(GetCurrentProcess(), &isWow64);
+                return isWow64 ? "64-bit Windows (WOW64; IsWow64Process2 unavailable)" : "32-bit Windows";
+        }
+
+        // The main thread at the moment of the report, captured from another thread.
+        //
+        // This is the single most useful thing a crash on a worker thread can show, and it
+        // is what cracked Randomtrr2's report: the worker's stack only said "a BBCF job
+        // touched freed memory", while the main thread was sitting in exit() behind a
+        // "Thread Delete Time Out." box - i.e. the game was already closing.
+        //
+        // POD-only and SEH-guarded: the main thread is SUSPENDED while this runs, so
+        // nothing here may allocate or take a lock (it could be holding the heap lock),
+        // and its stack is read raw rather than through dbghelp. Two views: the EBP chain,
+        // which is exact where frame pointers exist, and a scan for values that point into
+        // BBCF.exe or the mod, which survives frame-pointer-omitted system DLLs.
+        struct ThreadStackCapture
+        {
+                bool suspended;
+                bool haveContext;
+                DWORD error;
+                DWORD eip;
+                DWORD esp;
+                DWORD ebp;
+                uintptr_t chain[40];
+                int chainCount;
+                uintptr_t scan[32];
+                int scanCount;
+        };
+
+        bool InRange(uintptr_t value, uintptr_t begin, uintptr_t end)
+        {
+                return value >= begin && value < end;
+        }
+
+        void CaptureThreadStackGuarded(HANDLE thread, uintptr_t gameBegin, uintptr_t gameEnd,
+                                       uintptr_t modBegin, uintptr_t modEnd, ThreadStackCapture& out)
+        {
+                if (SuspendThread(thread) == static_cast<DWORD>(-1))
+                {
+                        out.error = GetLastError();
+                        return;
+                }
+                out.suspended = true;
+
+                CONTEXT context{};
+                context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+                if (!GetThreadContext(thread, &context))
+                {
+                        out.error = GetLastError();
+                        ResumeThread(thread);
+                        return;
+                }
+                out.haveContext = true;
+#if defined(_M_IX86)
+                out.eip = context.Eip;
+                out.esp = context.Esp;
+                out.ebp = context.Ebp;
+
+                // Copy the stack while the thread is suspended, analyse it after resuming.
+                // Nothing here may fault: dispatching an exception walks the loaded-module
+                // list, and a thread suspended inside a DLL load or unload holds that lock,
+                // so the fault never finishes and the thread is never resumed (2026-10-09,
+                // the frame-stall sampler hung the game's close exactly that way).
+                static unsigned char stackCopy[0x8000];
+                size_t stackBytes = 0;
+                MEMORY_BASIC_INFORMATION region{};
+                if (VirtualQuery(reinterpret_cast<const void*>(context.Esp), &region, sizeof(region)) != 0 &&
+                    region.State == MEM_COMMIT && (region.Protect & PAGE_GUARD) == 0)
+                {
+                        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
+                        size_t want = regionEnd - context.Esp;
+                        if (want > sizeof(stackCopy))
+                        {
+                                want = sizeof(stackCopy);
+                        }
+                        SIZE_T read = 0;
+                        if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(context.Esp),
+                                              stackCopy, want, &read))
+                        {
+                                stackBytes = read & ~static_cast<size_t>(3);
+                        }
+                }
+                ResumeThread(thread);
+
+                const uintptr_t stackLow = context.Esp;
+                const uintptr_t stackHigh = context.Esp + stackBytes;
+                auto readStack = [&](uintptr_t address, uintptr_t& value) -> bool
+                {
+                        if (address < stackLow || address + sizeof(uintptr_t) > stackHigh)
+                        {
+                                return false;
+                        }
+                        memcpy(&value, stackCopy + (address - stackLow), sizeof(value));
+                        return true;
+                };
+
+                out.chain[out.chainCount++] = context.Eip;
+                uintptr_t frame = context.Ebp;
+                while (out.chainCount < static_cast<int>(_countof(out.chain)))
+                {
+                        uintptr_t next = 0;
+                        uintptr_t returnAddress = 0;
+                        if ((frame & 3) != 0 || !readStack(frame, next) || !readStack(frame + 4, returnAddress) ||
+                            returnAddress == 0)
+                        {
+                                break;
+                        }
+                        out.chain[out.chainCount++] = returnAddress;
+                        if (next <= frame)
+                        {
+                                break;
+                        }
+                        frame = next;
+                }
+
+                for (size_t offset = 0; offset + sizeof(uintptr_t) <= stackBytes &&
+                     out.scanCount < static_cast<int>(_countof(out.scan)); offset += sizeof(uintptr_t))
+                {
+                        uintptr_t value = 0;
+                        memcpy(&value, stackCopy + offset, sizeof(value));
+                        if (InRange(value, gameBegin, gameEnd) || InRange(value, modBegin, modEnd))
+                        {
+                                out.scan[out.scanCount++] = value;
+                        }
+                }
+#else
+                ResumeThread(thread);
+#endif
+        }
+
+        // A stack slot is only worth printing if it is a return address, i.e. the bytes
+        // just before it are a call: E8 rel32 (5 bytes), FF /2 with a disp32 or absolute
+        // operand (6), FF /2 with a disp8 (3), or FF /2 through a register (2). Everything
+        // else in a module range is a pointer to data or a string. Guarded: the candidate
+        // can sit at the very start of a mapping.
+        bool LooksLikeReturnAddressGuarded(uintptr_t value)
+        {
+                __try
+                {
+                        const uint8_t* const p = reinterpret_cast<const uint8_t*>(value);
+                        if (p[-5] == 0xE8)
+                        {
+                                return true;
+                        }
+                        if (p[-6] == 0xFF && (p[-5] & 0x38) == 0x10)
+                        {
+                                return true;
+                        }
+                        if (p[-3] == 0xFF && (p[-2] & 0x38) == 0x10)
+                        {
+                                return true;
+                        }
+                        if (p[-2] == 0xFF && (p[-1] & 0xF8) == 0xD0)
+                        {
+                                return true;
+                        }
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                }
+                return false;
+        }
+
+        void AppendMainThreadStack(std::ostringstream& oss, const SymbolApi& api)
+        {
+                const DWORD mainThread = ExitDiagnostics::MainThreadId();
+                const HANDLE handle = ExitDiagnostics::MainThreadHandle();
+                const DWORD faultingThread = g_faultingThreadId.load();
+
+                oss << "\nMain thread (" << mainThread << ") at the time of this report:\n";
+                if (mainThread == 0 || handle == nullptr)
+                {
+                        oss << "  <main thread was not recorded at startup>\n";
+                        return;
+                }
+                if (mainThread == faultingThread || mainThread == GetCurrentThreadId())
+                {
+                        oss << "  <the main thread is the faulting thread - see the stack above>\n";
+                        return;
+                }
+
+                const HMODULE game = GetModuleHandleW(nullptr);
+                HMODULE self = nullptr;
+                GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCWSTR>(&AppendMainThreadStack), &self);
+                const uintptr_t gameBegin = reinterpret_cast<uintptr_t>(game);
+                const uintptr_t modBegin = reinterpret_cast<uintptr_t>(self);
+
+                ThreadStackCapture capture{};
+                CaptureThreadStackGuarded(handle, gameBegin, gameBegin + ImageSizeOf(game),
+                                          modBegin, modBegin + (self ? ImageSizeOf(self) : 0), capture);
+                if (!capture.haveContext)
+                {
+                        oss << "  <could not " << (capture.suspended ? "read its context" : "suspend it")
+                            << ", error " << capture.error << ">\n";
+                        return;
+                }
+
+                oss << "  eip=" << Hex32(capture.eip) << " esp=" << Hex32(capture.esp)
+                    << " ebp=" << Hex32(capture.ebp) << "\n";
+                oss << "  Frame chain (innermost first):\n";
+                for (int i = 0; i < capture.chainCount; ++i)
+                {
+                        char index[8];
+                        sprintf_s(index, "%02d", i);
+                        oss << "    #" << index << " 0x" << Hex32(static_cast<uint32_t>(capture.chain[i])) << "  "
+                            << DescribeAddress(capture.chain[i]) << DescribeSymbol(api, capture.chain[i]) << "\n";
+                }
+                oss << "  Return addresses into BBCF.exe / the mod found on its stack (innermost first;\n"
+                       "  survives frames the chain above cannot follow):\n";
+                int printed = 0;
+                uintptr_t previous = 0;
+                for (int i = 0; i < capture.scanCount; ++i)
+                {
+                        const uintptr_t value = capture.scan[i];
+                        if (value == previous || !LooksLikeReturnAddressGuarded(value))
+                        {
+                                continue;
+                        }
+                        previous = value;
+                        ++printed;
+                        oss << "    " << DescribeAddress(value) << DescribeSymbol(api, value) << "\n";
+                }
+                if (printed == 0)
+                {
+                        oss << "    <none>\n";
+                }
+        }
+
         std::string BuildContextText(PEXCEPTION_POINTERS ExPtr, const std::wstring& dumpPath, const SymbolApi& api)
         {
                 std::ostringstream oss;
@@ -726,10 +1031,19 @@ namespace
                 oss << "Mod version: " << MOD_VERSION_NUM << "\n";
                 oss << "Dump file: " << ToUtf8(dumpPath) << "\n";
 
+                oss << "Host: " << DescribeHost() << "\n";
+                if (ExitDiagnostics::IsExiting())
+                {
+                        oss << "DURING SHUTDOWN: the game was already closing when this happened - see\n"
+                               "\"Process phase\" and \"Lifecycle events\" below for what closed it.\n";
+                }
+
                 AppendExceptionDetail(oss, ExPtr);
                 AppendHeapFailureDetail(oss, ExPtr);
                 AppendRegisters(oss, ExPtr);
                 AppendStackTrace(oss, ExPtr, api);
+                AppendMainThreadStack(oss, api);
+                ExitDiagnostics::AppendReport(oss);
 
                 // Just the two bases every triage starts from: without them a
                 // "BBCF.exe+0x4f350" cannot be turned back into the static address
@@ -1102,6 +1416,91 @@ static bool TryGetRecentLogs(std::string* out)
 
 static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, bool showDialog);
 
+// Hidden Ghost Bots worker copies (BotFarm) keep ONE crash bundle per session of the copy that
+// started them. A build where the workers keep crashing (one every ~4 s for an hour, Toby
+// 2026-12-22) otherwise writes a full dump per crash - seconds each, so the restart comes later -
+// and every bundle prunes an older one, so a crash loop in the workers wiped the player's own
+// crash reports from CrashReports. Later worker crashes of the same session only count in
+// BBCF_IM\CrashReports\WorkerCrashes.txt and leave one line (code + module+offset) in the worker's
+// own log, which BotFarm keeps as DEBUG_worker<k>_try<n>.txt.
+//
+// Returns true when this crash should write its bundle. Stack buffers and plain file calls only:
+// this runs on the crash path.
+static bool ClaimWorkerCrashBundle(const char* reason, PEXCEPTION_POINTERS ExPtr)
+{
+        wchar_t parentText[16] = {};
+        const DWORD parentLen = GetEnvironmentVariableW(L"BBCF_IM_WORKER_PARENT", parentText, 16);
+        const unsigned long parent = parentLen > 0 && parentLen < 16 ? wcstoul(parentText, nullptr, 10) : 0;
+
+        wchar_t path[MAX_PATH] = {};
+        const std::wstring root = GetCrashRootDirectory();
+        EnsureDirectory(root);
+        if (_snwprintf_s(path, _TRUNCATE, L"%ls\\WorkerCrashes.txt", root.c_str()) < 0) // a long install folder: no fast fail on the crash path
+                return true;
+
+        // Two workers can crash in the same moment: the file is opened unshared, so the second waits.
+        HANDLE file = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 40 && file == INVALID_HANDLE_VALUE; ++attempt)
+        {
+                file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file == INVALID_HANDLE_VALUE)
+                        Sleep(25);
+        }
+        if (file == INVALID_HANDLE_VALUE)
+                return true;   // no ledger: better one bundle too many than none
+
+        char text[128] = {};
+        DWORD read = 0;
+        ReadFile(file, text, sizeof(text) - 1, &read, nullptr);
+        text[read < sizeof(text) ? read : sizeof(text) - 1] = '\0';
+        unsigned long seenParent = 0;
+        long seenCrashes = 0;
+        if (sscanf_s(text, "session %lu crashes %ld", &seenParent, &seenCrashes) != 2 || seenParent != parent)
+                seenCrashes = 0;   // a new session of the main copy: its first worker crash gets a bundle
+        const long crashes = seenCrashes + 1;
+
+        char line[128] = {};
+        const int length = sprintf_s(line, "session %lu crashes %ld\r\n", parent, crashes);
+        SetFilePointer(file, 0, nullptr, FILE_BEGIN);
+        DWORD written = 0;
+        if (length > 0)
+                WriteFile(file, line, (DWORD)length, &written, nullptr);
+        SetEndOfFile(file);
+        CloseHandle(file);
+
+        if (crashes == 1)
+                return true;
+
+        // The one line kept for this crash: where it happened.
+        DWORD code = 0;
+        uintptr_t address = 0;
+        if (ExPtr != nullptr && !IsBadReadPtr(ExPtr, sizeof(EXCEPTION_POINTERS)) &&
+                ExPtr->ExceptionRecord != nullptr && !IsBadReadPtr(ExPtr->ExceptionRecord, sizeof(EXCEPTION_RECORD)))
+        {
+                code = ExPtr->ExceptionRecord->ExceptionCode;
+                address = reinterpret_cast<uintptr_t>(ExPtr->ExceptionRecord->ExceptionAddress);
+        }
+        char moduleName[MAX_PATH] = "?";
+        uintptr_t moduleBase = 0;
+        HMODULE module = nullptr;
+        if (address != 0 && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(address), &module) && module != nullptr)
+        {
+                moduleBase = reinterpret_cast<uintptr_t>(module);
+                char full[MAX_PATH] = {};
+                if (GetModuleFileNameA(module, full, MAX_PATH) > 0)
+                {
+                        const char* slash = strrchr(full, '\\');
+                        strcpy_s(moduleName, slash ? slash + 1 : full);
+                }
+        }
+        CrashProgress("[Crash] Worker copy crash %ld of this session (%s): code=0x%08X at %s+0x%x. No bundle: "
+                      "the first worker crash of a session keeps the only one (WorkerCrashes.txt counts the rest).\n",
+                      crashes, reason ? reason : "unknown", code, moduleName,
+                      moduleBase ? static_cast<unsigned>(address - moduleBase) : static_cast<unsigned>(address));
+        return false;
+}
+
 // Deliberately holds no object with a destructor: __try is not allowed in a function that
 // needs unwinding, and this wrapper exists so that a fault anywhere in the bundle writer
 // still leaves a decision the caller can act on instead of taking the process down.
@@ -1114,6 +1513,31 @@ void WriteCrashBundle(const char* reason, PEXCEPTION_POINTERS ExPtr, bool showDi
                 return;
         }
 
+        // A hidden Replay AI worker copy has nobody to show a dialog to: the copy that started
+        // it notices it is gone and starts another.
+        if (GetEnvironmentVariableW(L"BBCF_IM_WORKER_HIDE", nullptr, 0) > 0)
+                showDialog = false;
+
+        // ...and keeps one bundle per session of that copy (ClaimWorkerCrashBundle). A skipped
+        // one still counts as handled: the handlers then end the copy quietly, as after a
+        // written bundle, instead of handing it to Windows' crash dialog.
+        if (BotFarm::IsWorker())
+        {
+                bool writeBundle = true;
+                __try
+                {
+                        writeBundle = ClaimWorkerCrashBundle(reason, ExPtr);
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                        writeBundle = true;
+                }
+                if (!writeBundle)
+                {
+                        g_crashBundleOk.store(true);
+                        return;
+                }
+        }
         CrashProgress("[Crash] WriteCrashBundle invoked (reason=%s, showDialog=%d)\n",
                       reason ? reason : "<null>", showDialog ? 1 : 0);
 
@@ -1236,7 +1660,7 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
                         if (!win)
                         {
                                 CrashProgress("[Crash] MiniDumpWriteDump failed err=%lu\n", GetLastError());
-                                wsprintf(messageBuffer, _T("MiniDumpWriteDump failed. Error: %u\n%ls"), GetLastError(), dumpPath.c_str());
+                                _snwprintf_s(messageBuffer, _TRUNCATE, L"MiniDumpWriteDump failed. Error: %u\n%ls", GetLastError(), dumpPath.c_str());
                         }
                         else
                         {
@@ -1244,7 +1668,7 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
                                 // The dump is what makes a crash solvable, so this is what
                                 // decides whether the handlers may swallow the crash.
                                 g_crashBundleOk.store(true);
-                                wsprintf(messageBuffer, _T("Crash bundle created:\n%ls"), crashDir.c_str());
+                                _snwprintf_s(messageBuffer, _TRUNCATE, L"Crash bundle created:\n%ls", crashDir.c_str());
                         }
                         CloseHandle(hFile);
                 }
@@ -1252,12 +1676,12 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
                 {
                         const DWORD err = GetLastError();
                         CrashProgress("[Crash] CreateFileW failed for dump path %s (err=%lu)\n", ToUtf8(dumpPath).c_str(), err);
-                        wsprintf(messageBuffer, _T("Could not create dump file at:\n%ls\nError: %lu"), dumpPath.c_str(), err);
+                        _snwprintf_s(messageBuffer, _TRUNCATE, L"Could not create dump file at:\n%ls\nError: %lu", dumpPath.c_str(), err);
                 }
         }
         else
         {
-                wsprintf(messageBuffer, _T("Could not load dbghelp; crash context saved at:\n%ls"), crashDir.c_str());
+                _snwprintf_s(messageBuffer, _TRUNCATE, L"Could not load dbghelp; crash context saved at:\n%ls", crashDir.c_str());
         }
 
         CrashProgress("[Crash] Bundle written to %s (dump ok=%d)\n",
@@ -1270,7 +1694,32 @@ static void WriteCrashBundleImpl(const char* reason, PEXCEPTION_POINTERS ExPtr, 
                 // force-fail the process out from under someone who simply had not clicked
                 // OK within a minute, which a test caught it doing exactly.
                 DisarmCrashWatchdog();
-                MessageBox(NULL, messageBuffer, _T("Unhandled exception"), MB_OK | MB_ICONERROR);
+
+                // Name the crash in the dialog itself: "a bundle was written" alone sends the
+                // user digging through folders for the one line that matters.
+                wchar_t dialogText[1024] = {};
+                if (ExPtr != nullptr && ExPtr->ExceptionRecord != nullptr)
+                {
+                        const EXCEPTION_RECORD& record = *ExPtr->ExceptionRecord;
+                        const std::string where = DescribeAddress(reinterpret_cast<uintptr_t>(record.ExceptionAddress));
+                        wsprintfW(dialogText, L"BBCF crashed: 0x%08lX %hs at %hs\nReason: %hs\n\n%ls",
+                                  record.ExceptionCode, ExceptionCodeName(record.ExceptionCode), where.c_str(),
+                                  reason ? reason : "unknown", messageBuffer);
+                }
+                else
+                {
+                        wsprintfW(dialogText, L"BBCF crashed.\nReason: %hs\n\n%ls",
+                                  reason ? reason : "unknown", messageBuffer);
+                }
+
+                // Topmost and foreground: an ownerless box otherwise opens behind the game
+                // window, and the crash looks like the game silently closing.
+                // A hidden Replay AI worker copy has nobody to tell: the copy that started it
+                // notices it is gone, restarts it and gives its replay back to the queue. Its
+                // crash report is written all the same. A window here only sat on top of the
+                // user's screen for a crash that cost nothing (2026-11-15).
+                if (!BotFarm::IsWorker())
+                        MessageBoxW(NULL, dialogText, L"BBCF Improvement Mod - crash", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
         }
 }
 
@@ -1511,6 +1960,281 @@ LONG WINAPI UnhandledExFilter(PEXCEPTION_POINTERS ExPtr)
         return FinishCrashHandling("UnhandledExFilter");
 }
 
+// ---------------------------------------------------------------------------------------
+// C++ throw tracking.
+//
+// BBCF's WinMain wraps the whole game in catch(...) and returns -1 (funclet at static
+// 0x0044EDD3). The SE translator it installs (0x0044E740, where our game-filter hook sits)
+// only sees SEH faults - the CRT never runs a translator for a C++ throw - so a throw that
+// escapes the main loop exits the game through the normal path: no WER report, no bundle,
+// a clean-shutdown log and "BBCF exit(-1): WinMain RETURNED". Seen 2026-09-29 on a ranked
+// loading screen. By the time that catch runs the exception object is out of reach, so the
+// vectored handler notes every first-chance C++ throw here and the catch hook reads the
+// last one on its thread.
+//
+// Runs on every C++ throw in the process, including the ones the thrower catches itself,
+// so recording allocates nothing, takes no lock and never logs.
+// ---------------------------------------------------------------------------------------
+namespace
+{
+        constexpr DWORD kMsvcCxxExceptionCode = 0xE06D7363;
+        constexpr int kCxxThrowRingSize = 16;
+        constexpr int kCxxThrowFrames = 24;
+
+        struct CxxThrowRecord
+        {
+                LONG sequence = 0; // 0 = never written
+                DWORD threadId = 0;
+                DWORD tick = 0;
+                uintptr_t throwInfo = 0;
+                char typeName[96] = {};
+                int frameCount = 0;
+                uintptr_t frames[kCxxThrowFrames] = {};
+        };
+
+        CxxThrowRecord g_cxxThrows[kCxxThrowRingSize];
+        std::atomic<LONG> g_cxxThrowCount{ 0 };
+
+        // ThrowInfo -> CatchableTypeArray -> first CatchableType -> TypeDescriptor name.
+        // On x86 these are absolute pointers. The first entry is the thrown type itself.
+        void ReadCxxTypeName(uintptr_t throwInfo, char* out, size_t size)
+        {
+                out[0] = '\0';
+                if (throwInfo == 0)
+                {
+                        strncpy_s(out, size, "<rethrow>", _TRUNCATE);
+                        return;
+                }
+
+                __try
+                {
+                        const uintptr_t catchableTypes = *reinterpret_cast<const uintptr_t*>(throwInfo + 0x0C);
+                        if (catchableTypes == 0 || *reinterpret_cast<const int*>(catchableTypes) <= 0)
+                        {
+                                return;
+                        }
+                        const uintptr_t catchableType = *reinterpret_cast<const uintptr_t*>(catchableTypes + 4);
+                        const uintptr_t typeDescriptor = *reinterpret_cast<const uintptr_t*>(catchableType + 4);
+                        const char* name = reinterpret_cast<const char*>(typeDescriptor + 8);
+                        size_t i = 0;
+                        for (; i + 1 < size && name[i] != '\0'; ++i)
+                        {
+                                out[i] = name[i];
+                        }
+                        out[i] = '\0';
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                        strncpy_s(out, size, "<unreadable>", _TRUNCATE);
+                }
+        }
+
+        // Frame-pointer walk from the raise context, bounded by this thread's stack. BBCF
+        // and the mod both keep frame pointers, so this reaches the thrower and its callers.
+        int WalkFramesFromContext(const CONTEXT* context, uintptr_t* frames, int maxFrames)
+        {
+                const NT_TIB* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+                const uintptr_t stackLow = reinterpret_cast<uintptr_t>(tib->StackLimit);
+                const uintptr_t stackHigh = reinterpret_cast<uintptr_t>(tib->StackBase);
+
+                int count = 0;
+                frames[count++] = static_cast<uintptr_t>(context->Eip);
+                uintptr_t ebp = static_cast<uintptr_t>(context->Ebp);
+                while (count < maxFrames &&
+                       ebp >= stackLow && ebp + 8 <= stackHigh && (ebp & 3) == 0)
+                {
+                        const uintptr_t next = *reinterpret_cast<const uintptr_t*>(ebp);
+                        const uintptr_t ret = *reinterpret_cast<const uintptr_t*>(ebp + 4);
+                        if (ret == 0)
+                        {
+                                break;
+                        }
+                        frames[count++] = ret;
+                        if (next <= ebp)
+                        {
+                                break;
+                        }
+                        ebp = next;
+                }
+                return count;
+        }
+
+        void RecordCxxThrow(PEXCEPTION_POINTERS ExPtr)
+        {
+                const EXCEPTION_RECORD* record = ExPtr->ExceptionRecord;
+                if (record->NumberParameters < 3)
+                {
+                        return;
+                }
+
+                const LONG sequence = g_cxxThrowCount.fetch_add(1) + 1;
+                CxxThrowRecord& slot = g_cxxThrows[(sequence - 1) % kCxxThrowRingSize];
+                slot.sequence = 0;
+                slot.threadId = GetCurrentThreadId();
+                slot.tick = GetTickCount();
+                slot.throwInfo = static_cast<uintptr_t>(record->ExceptionInformation[2]);
+                ReadCxxTypeName(slot.throwInfo, slot.typeName, sizeof(slot.typeName));
+                slot.frameCount = ExPtr->ContextRecord
+                        ? WalkFramesFromContext(ExPtr->ContextRecord, slot.frames, kCxxThrowFrames)
+                        : 0;
+                slot.sequence = sequence;
+        }
+
+        bool FindLastCxxThrowOnThread(DWORD threadId, CxxThrowRecord* out, LONG* totalThrows)
+        {
+                const LONG total = g_cxxThrowCount.load();
+                *totalThrows = total;
+                for (LONG seq = total; seq > 0 && seq > total - kCxxThrowRingSize; --seq)
+                {
+                        const CxxThrowRecord& slot = g_cxxThrows[(seq - 1) % kCxxThrowRingSize];
+                        if (slot.sequence == seq && slot.threadId == threadId)
+                        {
+                                *out = slot;
+                                return true;
+                        }
+                }
+                return false;
+        }
+
+        // ".?AVbad_alloc@std@@" -> "std::bad_alloc". Templates and other decorations are
+        // left as they are; the raw name is still unambiguous.
+        std::string UndecorateTypeName(const char* raw)
+        {
+                std::string name(raw);
+                if (name.size() < 7 ||
+                    (name.compare(0, 4, ".?AV") != 0 && name.compare(0, 4, ".?AU") != 0) ||
+                    name.find_first_of("?$", 4) != std::string::npos ||
+                    name.compare(name.size() - 2, 2, "@@") != 0)
+                {
+                        return name;
+                }
+
+                std::vector<std::string> parts;
+                std::string body = name.substr(4, name.size() - 6);
+                size_t start = 0;
+                for (;;)
+                {
+                        const size_t at = body.find('@', start);
+                        parts.push_back(body.substr(start, at - start));
+                        if (at == std::string::npos) break;
+                        start = at + 1;
+                }
+
+                std::string result;
+                for (auto it = parts.rbegin(); it != parts.rend(); ++it)
+                {
+                        if (!result.empty()) result += "::";
+                        result += *it;
+                }
+                return result;
+        }
+
+        // The 32-bit game has 2 GB of address space, and a failed large allocation is the
+        // prime suspect for a throw on a loading screen (see the char-select atlas OOM).
+        // "largest free" is the number that decides whether a big allocation can succeed.
+        void DescribeAddressSpace(char* out, size_t size)
+        {
+                SYSTEM_INFO info{};
+                GetSystemInfo(&info);
+                const uintptr_t limit = reinterpret_cast<uintptr_t>(info.lpMaximumApplicationAddress);
+
+                uintptr_t address = 0;
+                SIZE_T freeTotal = 0, largestFree = 0, committed = 0, reserved = 0;
+                MEMORY_BASIC_INFORMATION mbi{};
+                while (address < limit &&
+                       VirtualQuery(reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi)) == sizeof(mbi))
+                {
+                        if (mbi.State == MEM_FREE)
+                        {
+                                freeTotal += mbi.RegionSize;
+                                largestFree = std::max(largestFree, mbi.RegionSize);
+                        }
+                        else if (mbi.State == MEM_COMMIT)
+                        {
+                                committed += mbi.RegionSize;
+                        }
+                        else
+                        {
+                                reserved += mbi.RegionSize;
+                        }
+
+                        const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                        if (next <= address) break;
+                        address = next;
+                }
+
+                sprintf_s(out, size,
+                          "address space: %u MB committed, %u MB reserved, %u MB free, largest free "
+                          "block %.2f MB (user limit %u MB)",
+                          static_cast<unsigned>(committed >> 20), static_cast<unsigned>(reserved >> 20),
+                          static_cast<unsigned>(freeTotal >> 20), largestFree / (1024.0 * 1024.0),
+                          static_cast<unsigned>((limit + 1) >> 20));
+        }
+}
+
+static void ReportCxxExceptionSwallowedByGameImpl(const char* where, const char* outcome);
+
+// Called from inside the game's catch funclet. If the report itself throws (the likely
+// culprit is running out of memory, and the report allocates), the throw must not leave
+// this function: a second exception in flight inside a catch block ends in terminate().
+void ReportCxxExceptionSwallowedByGame(const char* where)
+{
+        try
+        {
+                ReportCxxExceptionSwallowedByGameImpl(where, " swallowed a C++ exception and the game is closing with exit code -1.\n");
+        }
+        catch (...)
+        {
+                ForceLog("[Crash] The report for a swallowed C++ exception threw; writing a bundle without it.\n");
+                ArmCrashWatchdog("WinMain catch(...) crash handling");
+                WriteCrashBundleForCurrentContext("Game's WinMain catch(...) swallowed a C++ exception "
+                                                  "(details unavailable - the report itself failed)",
+                                                  kMsvcCxxExceptionCode, true);
+                DisarmCrashWatchdog();
+        }
+}
+
+static void ReportCxxExceptionSwallowedByGameImpl(const char* where, const char* outcome)
+{
+        const DWORD threadId = GetCurrentThreadId();
+        CxxThrowRecord last;
+        LONG totalThrows = 0;
+        const bool found = FindLastCxxThrowOnThread(threadId, &last, &totalThrows);
+
+        char addressSpace[192] = {};
+        DescribeAddressSpace(addressSpace, sizeof(addressSpace));
+
+        std::ostringstream reason;
+        reason << where << outcome;
+        if (found)
+        {
+                reason << "Last C++ throw on this thread (" << (GetTickCount() - last.tick) << " ms ago, "
+                       << totalThrows << " throws this session): type=" << UndecorateTypeName(last.typeName)
+                       << " (" << last.typeName << "), type info in " << DescribeAddress(last.throwInfo) << "\n"
+                       << "Throw stack (raise site first):\n";
+                for (int i = 0; i < last.frameCount; ++i)
+                {
+                        reason << "  #" << i << " " << DescribeAddress(last.frames[i]) << "\n";
+                }
+        }
+        else
+        {
+                reason << "No C++ throw on this thread was recorded (" << totalThrows
+                       << " this session). It may have been older than the last " << kCxxThrowRingSize
+                       << " throws, or thrown before the vectored handler was installed.\n";
+        }
+        reason << addressSpace << "\n";
+
+        const std::string text = reason.str();
+        LOG(0, "[Crash] %s", text.c_str());
+
+        // The game exits on its own once the catch returns, so the watchdog only guards the
+        // bundle write. The dialog is shown because this used to be a completely silent exit.
+        ArmCrashWatchdog("WinMain catch(...) crash handling");
+        WriteCrashBundleForCurrentContext(text.c_str(), kMsvcCxxExceptionCode, true);
+        DisarmCrashWatchdog();
+}
+
 static LONG WINAPI VectoredCrashHandler(PEXCEPTION_POINTERS ExPtr)
 {
         if (!ExPtr || !ExPtr->ExceptionRecord)
@@ -1519,6 +2243,12 @@ static LONG WINAPI VectoredCrashHandler(PEXCEPTION_POINTERS ExPtr)
         }
 
         const DWORD code = ExPtr->ExceptionRecord->ExceptionCode;
+
+        if (code == kMsvcCxxExceptionCode)
+        {
+                RecordCxxThrow(ExPtr);
+                return EXCEPTION_CONTINUE_SEARCH;
+        }
 
         // Catch heap corruption and other fail-fast style exceptions that may bypass
         // the standard unhandled filter.
@@ -1556,8 +2286,32 @@ void WriteCrashBundleForCurrentContext(const char* reason, DWORD pseudoException
         WriteCrashBundle(reason, &pointers, showDialog);
 }
 
+// abort() in the mod's CRT: std::terminate (a C++ exception nothing caught, e.g. a bad_alloc on
+// one of the mod's own threads) or a CRT check. It ends in __fastfail, which no exception layer
+// sees, so it used to be a silent exit (2026-12-14: an out-of-memory throw while loading a
+// Jukebox song). SIGABRT runs first, on the aborting thread, where the last throw is known.
+static void __cdecl OnModAbort(int)
+{
+        static volatile LONG s_once = 0;
+        if (InterlockedExchange(&s_once, 1) != 0)
+                return;
+        try
+        {
+                ReportCxxExceptionSwallowedByGameImpl("abort() in the mod",
+                        ": a C++ exception nothing caught (on the thread below), or a C runtime check, ended the game.\n");
+        }
+        catch (...)
+        {
+                ArmCrashWatchdog("abort() crash handling");
+                WriteCrashBundleForCurrentContext("abort() in the mod (details unavailable)", 0xC0000409, true);
+                DisarmCrashWatchdog();
+        }
+}
+
 void InstallCrashHandlers()
 {
+        signal(SIGABRT, OnModAbort);
+        _set_abort_behavior(0, _WRITE_ABORT_MSG);   // no "abort() has been called" box: ours replaces it
         if (!g_vectoredHandler)
         {
                 g_vectoredHandler = AddVectoredExceptionHandler(1, VectoredCrashHandler);

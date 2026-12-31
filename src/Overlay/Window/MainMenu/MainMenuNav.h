@@ -55,8 +55,7 @@ namespace MainMenu
 
 		Overlays_Hitboxes,
 		Overlays_FrameStep,
-		Overlays_FrameAdvantage,
-		Overlays_FrameHistory,
+		Overlays_FrameHistory,      // the "Frame data" section (frame bar, advantage, gaps)
 		Overlays_HpNumbers,
 		Overlays_InputDisplay,
 		Overlays_ComboData,
@@ -64,15 +63,18 @@ namespace MainMenu
 
 		Online_Window,
 		Online_Ranked,
+		Online_PlayerRooms,
 		Online_RoomSettings,
 		Online_Avatar,
 		Online_ForeignPalettes,
+		Online_ConnectionMs,
 		Online_InputDelay,
+		Online_Performance,
 
 		Replays_Rewind,
-		Replays_Files,
 		Replays_Capture,
 		Replays_Takeover,
+		Replays_ReplayAi,
 		Replays_Database,
 
 		Look_Palettes,
@@ -121,6 +123,10 @@ namespace MainMenu
 	// still opens - people have to be able to find out a feature exists before they can want
 	// it.
 	bool BeginSection(EntryId entry, bool available = true);
+
+	// True while the search is about to jump to this entry (not consumed). Lets a section
+	// open itself when the target is one of the groups drawn inside it.
+	bool IsFocusPending(EntryId entry);
 
 	// An always-visible heading for a declared Item_Group.
 	void GroupLabel(EntryId entry, bool available = true);

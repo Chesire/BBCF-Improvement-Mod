@@ -1,5 +1,7 @@
 #include "hooks_bbcf.h"
+#include "Network/ResultUpload.h"
 #include "Game/ReplayPauseHud.h"
+#include "Game/DesyncChecksumFix.h"
 
 #include "Core/crashdump.h"
 #include "Core/interfaces.h"
@@ -7,13 +9,33 @@
 #include "Core/Settings.h"
 #include "Core/utils.h"
 #include "Game/MatchState.h"
+#include "Core/Automation.h"
+#include "Game/ReplayAi/ReplaySim.h"
+#include "Core/OfflineMode.h"
+#include "Network/ConnectionBadgeMs.h"
+#include "Network/LobbyFixes.h"
+#include "Network/LobbyTrace.h"
+#include "Game/TrainingDummyGuard.h"
+#include "Game/BgmPanelOffsetGuard.h"
+#include "Game/HatRenderer.h"
+#include "Game/GlyphAtlasGuard.h"
+#include "Game/NetColourBadgeGuard.h"
+#include "Game/CaretTextGuard.h"
+#include "Game/LongNameCopyGuard.h"
+#include "Game/NetplayArenaKeeper.h"
+#include "Core/TestProbes.h"
+#include "Game/DesyncDiagnostics.h"
 #include "Game/NetworkStallDiagnostics.h"
 #include "Game/SpectatorSyncDiagnostics.h"
 #include "Game/gamestates.h"
 #include "Game/stages.h"
 #include "Hooks/HookManager.h"
 #include "Hooks/RankedAutomationHarness.h"
+#include "Network/ProfileSync.h"
+#include "Network/SignInRetry.h"
+#include "Input/LocalInputManager.h"
 #include "Network/RankedListConnectionFilter.h"
+#include "Network/RoomCreationMemory.h"
 #include "Network/RoomManager.h"
 #include "Overlay/WindowManager.h"
 #include "SteamApiWrapper/steamApiWrappers.h"
@@ -24,6 +46,7 @@
 #include "Web/update_check.h"
 #include "Game/ReplayFiles/ReplayFileManager.h"
 #include "Audio/MusicManager.h"
+#include "Audio/AudioTimingDiag.h"
 #include "Game/Playbacks/UnlimitedPlaybackManager.h"
 #include "Game/TasManager.h"
 #include "Game/ReplayTakeover/ReplayTakeoverFeatureFlags.h"
@@ -8529,6 +8552,14 @@ unsigned int g_overlayKeyMsgs = 0;
 
 LRESULT ImGuiWndProcCounted(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+	// Alt+F4, the X and SC_CLOSE all arrive here as WM_CLOSE (the game's handler at 0x0044F350
+	// answers it with DestroyWindow). While a match result is still on its way to the profile
+	// server the close is held - "handled" skips the DestroyWindow - and ResultUpload sends it
+	// again once the result lands, after 10 s, or on "Quit anyway".
+	if (msg == WM_CLOSE && ResultUpload::InterceptClose())
+	{
+		return 1;
+	}
 	switch (msg)
 	{
 	case WM_MOUSEMOVE: case WM_NCMOUSEMOVE:
@@ -8664,12 +8695,20 @@ int PassKeyboardInputToGame()
 		return 0;
 	}
 
+	// A mod screen covering the game (the replay database) or a bot build driving it.
+	if (LocalInput::Manager::Get().GameInputMuted())
+	{
+		return 0;
+	}
+
 	return 1;
 }
 
 extern "C" BOOL __stdcall GetKeyboardStateFiltered(PBYTE lpKeyState)
 {
-	if (!IsControllerHooksRuntimeAllowed())
+	// The local input system routes keyboards through the players itself; the older
+	// per-keyboard filter (and the Player 2 battle override it drives) must not run on top.
+	if (!IsControllerHooksRuntimeAllowed() || LocalInput::Manager::Get().IsActive())
 	{
 		return GetKeyboardState(lpKeyState);
 	}
@@ -8989,6 +9028,12 @@ void __declspec(naked)SpectatorSyncInputErrorHookFunc()
 }
 
 DWORD GetStageSelectAddrJmpBackAddr = 0;
+// Bumped every time character select (re)builds its stage / music menu. DefaultSelections
+// moves the cursors to the player's default stage and song on the next frame, once the game
+// has finished putting back its own last choice (Game/DefaultSelections.h).
+unsigned int g_cssStageMenuBuilds = 0;
+unsigned int g_cssMusicMenuBuilds = 0;
+
 void __declspec(naked)GetStageSelectAddr()
 {
 	LOG_ASM(2, "GetStageSelectAddr\n");
@@ -8996,6 +9041,9 @@ void __declspec(naked)GetStageSelectAddr()
 	__asm
 	{
 		mov dword ptr[ecx + 0F54h], 0
+		pushfd   // the instructions this replaces leave the flags alone; so must we
+		inc g_cssStageMenuBuilds
+		popfd
 		pushad
 		mov eax, ecx
 		add eax, 0A0h
@@ -9023,6 +9071,9 @@ void __declspec(naked)GetMusicSelectAddr()
 	__asm
 	{
 		mov dword ptr[ecx + 4], 0
+		pushfd   // the instructions this replaces leave the flags alone; so must we
+		inc g_cssMusicMenuBuilds
+		popfd
 		mov g_gameVals.musicSelect_X, ecx
 		push eax
 		mov eax, ecx
@@ -9217,7 +9268,7 @@ void __declspec(naked)GameUpdatePause()
 		cmp g_gameVals.pGameMode, 0 //check for nullpointer
 		je ORIG_CODE
 
-		call isPaletteEditingEnabledInCurrentState
+		call isFramePauseEnabledInCurrentState
 		cmp al, 0
 		je ORIG_CODE
 
@@ -9261,7 +9312,7 @@ void __declspec(naked)GetFrameCounter()
 
 	__asm pushfd
 	__asm pushad
-	if (IsControllerHooksRuntimeAllowed())
+	if (IsControllerHooksRuntimeAllowed() && !LocalInput::Manager::Get().IsActive())
 	{
 		ControllerOverrideManager::GetInstance().TickAutoRefresh();
 	}
@@ -9270,6 +9321,9 @@ void __declspec(naked)GetFrameCounter()
 	RankedProbeTickFrameState();
 	RankedAutomationHarness::Tick();
 	GetMusicManager().Update();
+	AudioTimingDiag::OnGameTick();
+	DesyncDiagnostics::Tick();
+	TestProbes::OnGameFrame();
 #if BBCF_ENABLE_UNLIMITED_REPLAY_TAKEOVER
 	{
 		UnlimitedReplayTakeoverManager::Instance().Tick();
@@ -9283,6 +9337,14 @@ void __declspec(naked)GetFrameCounter()
 		// original code
 		mov eax, [esi]
 		inc dword ptr[esi + 0Ch]
+	}
+	__asm pushfd
+	__asm pushad
+	TasManager::Instance().FinalizeFrameAfterIncrement();
+	__asm popad
+	__asm popfd
+	_asm
+	{
 		jmp[GetFrameCounterJmpBackAddr]
 	}
 }
@@ -9444,9 +9506,14 @@ namespace
 			// minidump after this filter returns, so the process is not ours to kill once
 			// we are done - a watchdog left running here could fire on a process that was
 			// going to shut down on its own.
+			//
+			// The dialog is shown: without it a crash on this path looks exactly like the
+			// game quitting on its own (the bundle is written, but nothing says so), which
+			// is how a TAS base-state crash on 2026-10-04 got reported as "no crash log".
+			// The bundle writer disarms the watchdog before the dialog blocks.
 			ArmCrashWatchdog("Game-filter crash handling");
 			WriteCrashBundle("Game's own exception filter (BBCF caught this crash itself)",
-				g_bbcfFilterExceptionPointers, false);
+				g_bbcfFilterExceptionPointers, true);
 			DisarmCrashWatchdog();
 			return;
 		}
@@ -9457,7 +9524,7 @@ namespace
 		WriteCrashBundleForCurrentContext(
 			"Game's own exception filter (arguments unreadable)",
 			g_bbcfFilterExceptionCode != 0 ? g_bbcfFilterExceptionCode : 0x40000015 /* STATUS_FATAL_APP_EXIT */,
-			false);
+			true);
 		DisarmCrashWatchdog();
 	}
 }
@@ -9529,6 +9596,37 @@ void __declspec(naked) CrtFastFailCookieHook()
 		push 2
 		pop ecx
 		int 29h
+	}
+}
+
+// ---------------------------------------------------------------------------------------
+// WinMain catch(...).
+//
+// BBCF's WinMain (static 0x0044EB10) wraps the game in catch(...) whose funclet is
+//   0044EDD3: mov eax, 0044EDD9h   ; continuation: or eax,-1 -> WinMain returns -1
+//   0044EDD8: ret
+// Its SE translator routes SEH faults through the filter hooked above, but a plain C++
+// throw never touches the translator, so it lands here and the game closes as if it had
+// been quit: no WER, no bundle, a clean log ending in "BBCF exit(-1): WinMain RETURNED".
+// That is how a ranked loading screen "crashed" with nothing to show on 2026-09-29.
+//
+// The patch takes the 5-byte mov; the funclet is only reached through the EH tables and
+// nothing branches into 0x44EDD4..0x44EDD8 (checked against the disassembly). The hook
+// reports, then does the original mov and jumps to the original ret.
+// ---------------------------------------------------------------------------------------
+DWORD WinMainCatchAllJmpBackAddr = 0;
+DWORD WinMainCatchAllContinuation = 0;
+void __declspec(naked) WinMainCatchAllHook()
+{
+	__asm pushad
+	ReportCxxExceptionSwallowedByGame("BBCF's WinMain catch(...)");
+	__asm popad
+
+	// ORIGINAL instruction: mov eax, <continuation>
+	__asm
+	{
+		mov eax, WinMainCatchAllContinuation
+		jmp[WinMainCatchAllJmpBackAddr]
 	}
 }
 
@@ -9645,6 +9743,91 @@ void __declspec(naked)SkipReplayListConfirm()
 	}
 }
 
+// The per-match audio loader (FUN_00555A20) loads the battle BGM into file slot 0x3F from
+// "data/sound/BGM/" + filenameTable[selectStruct+0x1690], and skips the slot when that file
+// is not there. The sound setup then registers slot 0x3F anyway (FUN_0056B850 ->
+// FUN_004C0A70(4, ...)) and reads [null+0xC]: BBCF+0x57AC2, a crash in vanilla too.
+//
+// Replays reach it on their own. FUN_0047FF60 adds 1 to a replay's BGM index when the
+// replay's catalog version is below 4 and the index is above 0x22, and every replay recorded
+// online today has catalog version 0 (266 of 266 on the dev machine). Jase, 2026-10-20: a
+// replay recorded with 141 (982_btl_douchara_old) was shifted to 142 (bgm_end_rg, which only
+// ships in sound/bgm_End) and crashed on load, with and without the mod.
+//
+// So, only when the file the game is about to ask for is missing: in a replay take the
+// index back by one, otherwise (or if that is missing too) use track 0. If neither exists
+// either, the path is what is wrong, not the index, and nothing is touched.
+namespace
+{
+	constexpr uintptr_t kBgmLoadIndexReadRva = 0x001566BD; // mov esi,[edi+1690h] in FUN_00555A20
+	const BYTE kBgmLoadIndexReadBytes[] = { 0x8B, 0xB7, 0x90, 0x16, 0x00, 0x00 };
+	constexpr uintptr_t kBgmFilenameTableRva = 0x005DC650;
+	constexpr int kBgmTableEntries = 160; // 160..174 are voice-bank format strings
+	constexpr DWORD kSelectStructBgmOffset = 0x1690;
+
+	bool BgmIndexLoadable(int index)
+	{
+		if (index < 0 || index >= kBgmTableEntries)
+			return false;
+		const char* const* table = reinterpret_cast<const char* const*>(GetBbcfBaseAdress() + kBgmFilenameTableRva);
+		const char* name = table[index];
+		if (name == nullptr || name[0] == '\0')
+			return false;
+		const DWORD attrs = GetFileAttributesA(GamePath(std::string("data/sound/BGM/") + name).c_str());
+		return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+	}
+
+	void ValidateMatchBgmIndex(DWORD selectStruct)
+	{
+		if (selectStruct == 0)
+			return;
+		int* bgmIndex = reinterpret_cast<int*>(selectStruct + kSelectStructBgmOffset);
+		const int requested = *bgmIndex;
+		if (BgmIndexLoadable(requested))
+			return;
+
+		const bool replay = g_gameVals.pGameMode && *g_gameVals.pGameMode == GameMode_ReplayTheater;
+		int fallback = -1;
+		if (replay && BgmIndexLoadable(requested - 1))
+			fallback = requested - 1;
+		else if (BgmIndexLoadable(0))
+			fallback = 0;
+
+		if (fallback < 0)
+		{
+			LOG(0, "[BgmGuard] Match BGM index %d has no file in data/sound/BGM, and neither does any "
+			       "fallback; left as is (replay=%d)\n", requested, (int)replay);
+			return;
+		}
+
+		LOG(0, "[BgmGuard] Match BGM index %d has no file in data/sound/BGM; using %d instead so "
+		       "the match does not crash on an empty BGM slot (replay=%d)\n", requested, fallback, (int)replay);
+		*bgmIndex = fallback;
+	}
+}
+
+DWORD BgmLoadIndexReadJmpBackAddr = 0;
+void __declspec(naked) BgmLoadIndexRead()
+{
+	static DWORD sSelectStruct;
+	__asm
+	{
+		mov sSelectStruct, edi
+		pushfd
+		pushad
+	}
+
+	ValidateMatchBgmIndex(sSelectStruct);
+
+	__asm
+	{
+		popad
+		popfd
+		mov esi, [edi + 1690h]
+		jmp[BgmLoadIndexReadJmpBackAddr]
+	}
+}
+
 bool placeHooks_bbcf()
 {
 	LOG(2, "placeHooks_bbcf\n");
@@ -9690,6 +9873,14 @@ bool placeHooks_bbcf()
 	DCodeFetchTickJmpBackAddr = HookManager::SetHook("DCodeFetchTick",
 		"\x56\x8B\xF1\x57\x8B\xBE\xA0\x68\x00\x00\x83\xBF\xCC\x00\x00\x00\x01",
 		"xxxxxxxxxxxxxxxxx", 10, DCodeFetchTickHookFunc);
+
+	// Network-entry profile sync (FUN_004B0970) replaced by a C++ rewrite, plus the guard
+	// on the profile upload (FUN_004A96D0). See src/Network/ProfileSync.h.
+	ProfileSync::InstallHooks();
+
+	// A failed sign-in at network entry asks Retry / Continue instead of going online signed
+	// out. See src/Network/SignInRetry.h.
+	SignInRetry::InstallHooks();
 
 	// Ranked row-click latch (FUN_004a89d0, VA 0x4A89D0). Hooked by direct
 	// address (RVA 0xA89D0) like the other ranked-flow hooks - the prologue
@@ -9760,6 +9951,7 @@ bool placeHooks_bbcf()
 	// Not a hook: a one-byte branch flip, applied and removed by the setting. Located here
 	// because this is the first point at which the unpacked code is there to scan for.
 	ReplayPauseHud::Locate();
+	DesyncChecksumFix::Locate();   // a one-byte checksum mask, applied by the setting
 
 	GetIsHUDHiddenJmpBackAddr = HookManager::SetHook("GetIsHUDHidden", "\x83\x88\x78\x27\x00\x00\x00\x8B\x07\x8B\xCF\xFF\x50\x00\xB9\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x5F\xB8\x00\x00\x00\x00\x5B\xC3\x8B\x07\x8B\xCF\xFF\x50\x00\xB9\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x5F\xB8\x00\x00\x00\x00\x5B\xC3\x8B\x07",
 		"xxxxxx?xxxxxx?x????x????xx????xxxxxxxx?x????x????xx????xxxx", 7, GetIsHUDHidden);
@@ -9846,6 +10038,48 @@ bool placeHooks_bbcf()
 		LOG(1, "[Crash] CRT stack-cookie fastfail site not found; those crashes stay invisible.\n");
 	}
 
+	// WinMain's catch(...) funclet. The signature starts 12 bytes early, at the tail of the
+	// normal return path, because `mov eax,imm32; ret` alone is everywhere; the imm32s are
+	// relocated by ASLR and wildcarded. The continuation is read before patching and must
+	// be the byte after the funclet, or this is not the site we think it is.
+	const DWORD winMainCatchSite = HookManager::RegisterHook(
+		"WinMainCatchAllSite",
+		"\x8D\x4D\xBC\xE8\x00\x00\x00\x00\x8B\xC6\xEB\x18\xB8\x00\x00\x00\x00\xC3\xC7\x45\xFC\xFF\xFF\xFF\xFF\x8D\x4D\xBC\xE8\x00\x00\x00\x00\x83\xC8\xFF",
+		"xxxx????xxxxx????xxxxxxxxxxxx????xxx",
+		5);
+	const DWORD winMainCatchFunclet = winMainCatchSite != 0 ? winMainCatchSite + 12 : 0;
+	const DWORD winMainCatchContinuation = winMainCatchFunclet != 0 ? *reinterpret_cast<DWORD*>(winMainCatchFunclet + 1) : 0;
+	if (winMainCatchFunclet != 0 && winMainCatchContinuation == winMainCatchFunclet + 6)
+	{
+		WinMainCatchAllContinuation = winMainCatchContinuation;
+		WinMainCatchAllJmpBackAddr = HookManager::SetHook(
+			"WinMainCatchAll", winMainCatchFunclet, 5, WinMainCatchAllHook);
+	}
+	else
+	{
+		LOG(1, "[Crash] WinMain catch(...) site not found (site=0x%08X continuation=0x%08X); a C++ "
+		       "throw out of the main loop stays a silent exit(-1).\n", winMainCatchSite, winMainCatchContinuation);
+	}
+
+	// The bad_alloc that hook caught on 2026-10-02 and twice since: the 100 MB netplay arena
+	// or the 62 MB char-select stage buffer finding no hole big enough. Holds 100 MB of
+	// address space from boot and gives it to them only when they would otherwise throw.
+	InstallNetplayArenaKeeper();
+	InstallGlyphAtlasGuard();
+	InstallNetColourBadgeGuard();   // a room with a colour above 8 crashed every room list showing it
+	InstallCaretTextGuard();        // a name with a 0x5E byte (U+5Exx, U+xx5E, caret) hit BB_Assert line 995 and quit
+	InstallLongNameCopyGuard();     // a Steam name of 32+ UTF-8 bytes fast-failed the game when a lobby peer appeared
+	InstallBgmPanelOffsetGuard();
+	TrainingDummyGuard::InstallGamePatches(); // proximity block / wake-up crouch for the training dummy
+	HatRenderer::InstallGamePatches();   // the hats on the characters, drawn by the sprite pass
+	LobbyTrace::InstallGameHooks();
+	LobbyFixes::InstallGamePatches();
+	RoomCreationMemory::InstallGamePatches();   // Create room menu starts with the last room's options
+	ConnectionBadgeMs::InstallGamePatches();
+	Automation::InstallGamePatches();
+	ReplaySim::InstallGamePatches();
+	OfflineMode::InstallGamePatches();
+
 	//HookManager::RegisterHook
 	//UploadReplayToEndpointJmpBackAddr = HookManager::SetHook("UploadReplayToEndpoint", "\xA1\x40\x0C\x44\x01", "xxxxx", 5, UploadReplayToEndpoint);
 	//UploadReplayToEndpointJmpBackAddr = HookManager::SetHook("UploadReplayToEndpoint", "\x89\x43\x44", "xxx", 3, UploadReplayToEndpoint);
@@ -9860,6 +10094,16 @@ bool placeHooks_bbcf()
 	BeforeWriteReplayListDatJmpBackAddr = HookManager::SetHook("BeforeWriteReplayListDat", (DWORD)(GetBbcfBaseAdress() + 0x2C2AF8), 5, BeforeWriteReplayListDat);
 
 		HookManager::SetHook("SkipReplayListConfirm", (DWORD)(GetBbcfBaseAdress() + 0x002c3038), 5, SkipReplayListConfirm);
+
+		// By address, so check it is the instruction we replay. Nothing branches into its six
+		// bytes (checked across the whole image).
+		{
+			const BYTE* site = reinterpret_cast<const BYTE*>(GetBbcfBaseAdress() + kBgmLoadIndexReadRva);
+			if (std::memcmp(site, kBgmLoadIndexReadBytes, sizeof(kBgmLoadIndexReadBytes)) == 0)
+				BgmLoadIndexReadJmpBackAddr = HookManager::SetHook("BgmLoadIndexRead", (DWORD)site, 6, BgmLoadIndexRead);
+			else
+				LOG(0, "[BgmGuard] BGM index read not found at +0x%X; guard not placed\n", (unsigned)kBgmLoadIndexReadRva);
+		}
 
 		// The ranked RE hook pack is intentionally off for normal debug builds.
 		// Rankings/leaderboard capture needs stable menu entry first; these invasive

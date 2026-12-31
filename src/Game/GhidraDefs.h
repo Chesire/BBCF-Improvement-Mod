@@ -473,18 +473,20 @@ static constexpr uintptr_t ADDR_OnlineStorageTransferSingleton = 0x000B8F70;
 // Addresses are base-relative RVAs (Ghidra/dumpbin VAs assume image base
 // 0x00400000). Verified against tools/bbcf_disasm_ascii.txt.
 //
-// Each AA_CInput device object (keyboard / pad; the "controller pointer" the
-// SystemInputWrite hook sees in ESI) keeps three per-frame LOGICAL ACTION
-// bitmask words, one bit per keyconfig action index (1 << actionIndex,
-// actionCount at device+0x38, typically 30):
-//   device+0x28 = actions JUST PRESSED this frame (edge)
-//   device+0x2C = actions RELEASED this frame (edge)
-//   device+0x30 = actions HELD this frame (level)
-// Built by FUN_004963F0 (per-action loop calling vtbl+8 with the action
-// index, i.e. keyconfig-resolved "is physical binding down"). The mod's
-// SystemInputWrite hook at base+0x96408 sits at the loop's zero-init
-// instruction, so EBX there is always 0 - to observe real values read the
-// words AFTER FUN_004963F0 returns (e.g. from a per-frame tick).
+// CORRECTED 2026-10-07 (docs/Decompilation/Controllers.md): these words live in the
+// CONTROLLER TASK (GAME_KeyControler, size 0x58), not in an AA_CInput device. The
+// "controller pointer" the SystemInputWrite hook sees in ESI is a KeyControler; its
+// +0x18 is a device REGISTRY INDEX, not a device pointer. One bit per keyconfig action
+// index (1 << actionIndex, actionCount at +0x38 = 0x1C = 28, so bits 28-31 never set):
+//   ctrl+0x28 = actions JUST PRESSED this tick (edge vs. the previous effective word)
+//   ctrl+0x2C = actions RELEASED this tick
+//   ctrl+0x30 = PHYSICAL held word (before the +0x4C/+0x50 one-tick override)
+//   [ctrl+0x20]+0x0C = EFFECTIVE held word (history node; what ActionHeld reads)
+// Built by FUN_004963F0 (per-action loop calling vtbl+8 with the action index).
+// The SystemInputWrite hook at base+0x96408 sits at the zero-init of +0x30; writing a
+// word there MERGES with the device (the loop still ORs device bits in, and the
+// effective word is computed from the device), which is why the local input system
+// replaces FUN_004963F0 for its controllers instead (src/Input/GameInputBridge.cpp).
 // ---------------------------------------------------------------------------
 // Ghidra FUN_004963F0 - per-frame device action-word build (thiscall, ecx=device)
 static constexpr uintptr_t ADDR_InputDevice_BuildActionWords = 0x000963F0;
@@ -517,8 +519,12 @@ static constexpr uintptr_t ADDR_ActionIdMaskTable = 0x005DE0B0;
 // which fans out to both devices of that controller):
 // FUN_004641B0(actionId) = just-pressed (maskTable[id] & device+0x28)
 static constexpr uintptr_t ADDR_ControllerWrapper_ActionJustPressed = 0x000641B0;
-// FUN_00464170(actionId) = pressed-or-key-repeat (menu navigation variant)
+// FUN_00464170(actionId) = HELD (effective word & mask). CORRECTED 2026-10-07: it is
+// not a repeat check; the menu repeat check is FUN_004641F0 (just pressed, or held
+// >= 9 frames and every 4th frame). Name kept for existing callers.
 static constexpr uintptr_t ADDR_ControllerWrapper_ActionRepeatPressed = 0x00064170;
+static constexpr uintptr_t ADDR_ControllerWrapper_ActionHeld = 0x00064170;
+static constexpr uintptr_t ADDR_ControllerWrapper_ActionRepeat = 0x000641F0;
 // FUN_004640E0(rawMask) = just-pressed by raw bitmask (device+0x28 & mask)
 static constexpr uintptr_t ADDR_ControllerWrapper_MaskJustPressed = 0x000640E0;
 // FUN_0047E7B0(controllerId) cdecl - controller wrapper by id;
@@ -720,7 +726,11 @@ static constexpr uintptr_t ADDR_SystemKeyControler_DirExtrasJumpTable = 0x000698
 //     0x25 = ESCAPE, 0x26-0x31 = F1-F12, 0x41 = SPACE, 0x42 = BACKSPACE,
 //     0x54-0x5D = numpad 0-9, 0x5E = UP, 0x5F = RIGHT, 0x60 = DOWN, 0x61 = LEFT.
 static constexpr uintptr_t ADDR_Keyboard_VkToGameKeyTable = 0x006255C8; // 256 bytes, BSS
-static constexpr uintptr_t ADDR_Keyboard_Poll = 0x000194E0;             // FUN_004194E0
+// CORRECTED 2026-10-07: FUN_004194E0 only translates the VK state into the game-key
+// map; the GetKeyboardState call is the keyboard's vtbl+8, FUN_004194B0, which skips
+// polling while the app is inactive (app object 0xA5A500 +0xD0, set by WM_ACTIVATEAPP).
+static constexpr uintptr_t ADDR_Keyboard_Poll = 0x000194E0;             // FUN_004194E0 (translate)
+static constexpr uintptr_t ADDR_Keyboard_ReadState = 0x000194B0;        // FUN_004194B0 (vtbl+8)
 static constexpr uintptr_t ADDR_Keyboard_IsPressed = 0x00019400;        // FUN_00419400
 
 // ---------------------------------------------------------------------------
@@ -881,29 +891,25 @@ static constexpr uintptr_t ADDR_PaletteContainerLoad    = 0x001B6310; // FUN_005
 // the index change the engine's redraw depends on. Removing that per-frame correction fixed it,
 // confirmed by the reporter across ~22 matches on v8.1. See
 // docs/Research/TaokakaPaletteRefreshInvestigation.md for the full history.
-static constexpr uintptr_t ADDR_PaletteTextureRefresh_Main = 0x001B6940; // FUN_005B6940 (owner+0x830 container)
+static constexpr uintptr_t ADDR_PaletteTextureRefresh_Main = 0x001B6940; // FUN_005B6940: actually CreateGpu (D3DXCreateTexture), see Palettes.md
 static constexpr uintptr_t ADDR_PaletteTextureRefresh_Alt  = 0x001B6980; // FUN_005B6980 (owner+0x82C container)
 
-// Character-select config commit (0x0047D910), established 2026-08-14 from tools/bbcf_disasm.txt.
-// This is the routine the mod's GetPaletteIndexPointers hook already sits inside, at 0x0047D92D.
-// It copies the PENDING (character-select) config over the COMMITTED (in-match) copy:
+// Character-select resume snapshot (0x0047D910). The mod's GetPaletteIndexPointers hook sits
+// inside it at 0x0047D92D. It copies the LIVE slot blocks to a snapshot:
 //
-//   [edx+0x0118] -> [edx+0x16B8]   0x1C4 dwords   P1 character config
-//   [edx+0x1648] -> [edx+0x24D8]   8 dwords       P1 palette/color block   <- hook is here
-//   [edx+0x0828] -> [edx+0x1DC8]   0x1C4 dwords   P2 character config
-//   [edx+0x1668] -> [edx+0x24F8]   8 dwords       P2 palette/color block
+//   [edx+0x0118] -> [edx+0x16B8]   0x1C4 dwords   P1 CSS player state
+//   [edx+0x1648] -> [edx+0x24D8]   8 dwords       P1 slot block        <- hook is here
+//   [edx+0x0828] -> [edx+0x1DC8]   0x1C4 dwords   P2 CSS player state
+//   [edx+0x1668] -> [edx+0x24F8]   8 dwords       P2 slot block
 //
-// The native color index lives at +8 inside each 8-dword block, so what CharPaletteHandle holds
-// as m_pCurPalIndex is edx+0x1650 (P1) / edx+0x1670 (P2) -- i.e. the PENDING copy, the same words
-// character select writes into. This routine runs on the versus screen.
-//
-// Load-bearing consequence: BBCF's versus screen comes AFTER character select, so the ordering
-// across a color change is
-//     match ends -> character select (player picks) -> versus screen (this copy) -> match init
-// and anything the mod writes to the pending block after character select silently destroys the
-// player's pick. UpdatePalette()'s redraw toggle must therefore be undone on entry to character
-// select and nowhere later. See PaletteManager::OnCharacterSelect and
-// docs/Research/TaokakaPaletteRefreshInvestigation.md.
+// Corrected 2026-10-18 (docs/Decompilation/Palettes.md): the 0x1648 blocks are the LIVE match
+// config, and the battle reads the colour at +8 every time an entity resolves its palette
+// (EntityPaletteSource 0x0057C91A). The 0x24D8 copy is a resume snapshot, read back only when
+// returning from a ranked match (0x0047FD20), and never read in battle. This routine runs from
+// the main menu, offline CSS/VS and the ranked menu, never online, so it is NOT a per-match
+// commit. The hook is only useful to learn the two static addresses (0x00C91A00 / 0x00C91A20).
+// Any mod write to the colour dword during a battle changes what the game itself draws, and
+// characters re-read it every round.
 // Character select colour-preview palettes. The preview is indexed "dot art" and it draws
 // with the ORDINARY GAMEPLAY palettes: the bake reads char_<tag>_pal.pac out of resource
 // slot (ADDR_CssPaletteResourceSlot + charIndex). It never touches paldata.pac inside
@@ -966,6 +972,133 @@ static constexpr uintptr_t ADDR_GetOwnProfileBlob      = 0x0009D5C0;
 static constexpr uintptr_t ADDR_UploadOwnProfile       = 0x000A96D0;
 // Ghidra FUN_0040BF90 - source of the +0x04 stamp
 static constexpr uintptr_t ADDR_ProfileStampSource     = 0x0000BF90;
+
+// ---------------------------------------------------------------------------
+// Network-entry profile sync: the D-Code sync task (outer network task 3) that
+// downloads the own profile and shows "Cannot find player information. Would you
+// like to create a new profile?". Fully reimplemented by src/Network/ProfileSync.cpp;
+// RE in docs/Research/ProfileResetPromptInvestigation.md. All __fastcall/__thiscall
+// as noted, verified against the disassembly 2026-10-06.
+// ---------------------------------------------------------------------------
+// FUN_004B0970 - the task itself, __fastcall(ecx = task). Single caller 0x4A70BF.
+// Starts push ebx / push esi / push edi / mov esi,ecx; replaced at entry.
+static constexpr uintptr_t ADDR_ProfileSyncTask          = 0x000B0970;
+// FUN_004A96D0 prologue push ebp / mov ebp,esp / sub esp,0D0h (9 bytes); upload guard
+static constexpr size_t    SIZE_UploadOwnProfilePrologue = 9;
+// FUN_00486070 - returns a pointer to the network interface holder; vtable +0x18
+// gives the net object whose +0xC accepts any fetch result, +0x1C is a tick
+static constexpr uintptr_t ADDR_NetInterfaceHolder       = 0x00086070;
+// FUN_0049A400 - returns the net manager (DAT_00CAD000), the ecx of most calls below
+static constexpr uintptr_t ADDR_NetManager               = 0x0009A400;
+// FUN_0049A230 - starts the own profile download (loader cc := 1), thiscall(netMgr)
+static constexpr uintptr_t ADDR_OwnProfileFetchStart     = 0x0009A230;
+// FUN_0049A940 - own profile fetch tick + poll: -100 pending, 0 ok (cc 3/4), 100 failed (cc 6)
+static constexpr uintptr_t ADDR_OwnProfileFetchPoll      = 0x0009A940;
+// FUN_004A0CF0 - reset a row's loader (cc := 0), fastcall(blob)
+static constexpr uintptr_t ADDR_ProfileLoaderReset       = 0x000A0CF0;
+// FUN_004A1F70 - build a default profile (reset + cc := 4), fastcall(blob)
+static constexpr uintptr_t ADDR_ProfileBuildDefault      = 0x000A1F70;
+// FUN_004A9D20 - clears the task's dialog/request block (+0x24..+0xA8), fastcall(task)
+static constexpr uintptr_t ADDR_NetTaskClearRequests     = 0x000A9D20;
+// FUN_004A7F90 - dialog still busy (+0xAC or +0xB8 set), fastcall(task)
+static constexpr uintptr_t ADDR_NetTaskDialogBusy        = 0x000A7F90;
+// FUN_004A7C30 - switch outer network task, thiscall(task, id), ret 4
+static constexpr uintptr_t ADDR_NetTaskSwitch            = 0x000A7C30;
+// FUN_004B8D30 - poll the own upload, thiscall(transfer, blob), ret 4; 0 when latched
+static constexpr uintptr_t ADDR_OwnProfileUploadPoll     = 0x000B8D30;
+// FUN_004B9100 / FUN_004B9070 - DLC ownership query start / poll, thiscall(transfer)
+static constexpr uintptr_t ADDR_DlcQueryStart            = 0x000B9100;
+static constexpr uintptr_t ADDR_DlcQueryPoll             = 0x000B9070;
+// FUN_00643B40 + FUN_00648210 - D-Code DLC consistency check (nonzero = error)
+static constexpr uintptr_t ADDR_DCodeDlcHolder           = 0x00243B40;
+static constexpr uintptr_t ADDR_DCodeDlcCheck            = 0x00248210;
+// FUN_006983E0 - log a named network error, cdecl(const char*)
+static constexpr uintptr_t ADDR_NetLogError              = 0x002983E0;
+// "NTER_DCodeDLCCheckError", the string the game passes to it
+static constexpr uintptr_t ADDR_Str_DCodeDLCCheckError   = 0x004A9E24;
+// FUN_006B2160 + FUN_006AF6F0, FUN_0047C8C0, FUN_00475300 + FUN_004769C0 (thiscall, ret 8),
+// FUN_004B9700, FUN_006C4330 - DLC refresh / "new DLC" notice / network-ready latch
+static constexpr uintptr_t ADDR_DlcRefreshHolder         = 0x002B2160;
+static constexpr uintptr_t ADDR_DlcRefresh               = 0x002AF6F0;
+static constexpr uintptr_t ADDR_DlcFlagsHolder           = 0x0007C8C0;
+static constexpr uintptr_t ADDR_MessageQueueHolder       = 0x00075300;
+static constexpr uintptr_t ADDR_MessageQueuePost         = 0x000769C0;
+static constexpr uintptr_t ADDR_NetSessionInfo           = 0x000B9700;
+static constexpr uintptr_t ADDR_NetSessionReady          = 0x002C4330;
+// ---- Async result upload (src/Network/ResultUpload.cpp, docs/Decompilation/ResultUpload.md) ----
+// FUN_004A2740 Profile_SealWithSaveTime - thiscall(blob): +0x08 = 0x10001, +0x0C/+0x10 save time, seal
+static constexpr uintptr_t ADDR_ProfileSealWithSaveTime  = 0x000A2740;
+// FUN_00407940 - zero-initialises the 0xCC-byte request id block, thiscall(block), plain ret
+static constexpr uintptr_t ADDR_UploadRequestInit        = 0x00007940;
+// FUN_0049A470 NetData_CopyOwnId - thiscall(netMgr, block), ret 4
+static constexpr uintptr_t ADDR_NetDataCopyOwnId         = 0x0009A470;
+// FUN_004B9210 Transfer_SubmitUpload - thiscall(transfer, user, block, buffer, size, 0), ret 0x14.
+// The CUMSTask keeps the BUFFER POINTER (worker+0x90) and reads it on its own thread for every try.
+static constexpr uintptr_t ADDR_TransferSubmitUpload     = 0x000B9210;
+// FUN_004A0DC0 Profile_ApplyDisconnectPenalty - fastcall(blob): +0xC0 -= catalog+0x20008C
+static constexpr uintptr_t ADDR_ProfileApplyDisconnectPenalty = 0x000A0DC0;
+// DAT_00A29E30 AASTEAM_CUserManagedStorage*; +4 = the CUMSTask worker (+0x1C done, +0x1D busy,
+// +0x90 upload buffer, +0x94 download handle, +0xC0 bit0 error / bit1 run finished)
+static constexpr uintptr_t ADDR_UserManagedStorage       = 0x00629E30;
+// MatchCtx_PostMatchTick state 7: `call OwnProfileUploadPoll` (E8 A1 06 01 00); esi = ctx,
+// ctx+0x10 = frames left of 3000
+static constexpr uintptr_t ADDR_PostMatchUploadPollCall  = 0x000A868A;
+// Return addresses of the game's calls to UploadOwnProfile (which caller asked)
+static constexpr uintptr_t RET_UploadOwnProfile_PostMatch = 0x000A8652; // MatchCtx_PostMatchTick state 7
+static constexpr uintptr_t RET_UploadOwnProfile_Ranked37  = 0x000AF754; // NetTask_Ranked state 0x37
+static constexpr uintptr_t RET_UploadOwnProfile_4AAAD0    = 0x000AB30B;
+static constexpr uintptr_t RET_UploadOwnProfile_4B01B0    = 0x000B0441;
+// DAT_00CF77A8 - TUS latch: nonzero skips every profile upload and D-Code read
+static constexpr uintptr_t ADDR_TusLatch                 = 0x008F77A8;
+// DAT_00A5A054 - work manager result (mgr+4): 7 read ok, 8 write ok, 9 no data, 0xB error
+static constexpr uintptr_t ADDR_WorkMgrResult            = 0x0065A054;
+// Loader sub-object: *(blob + 0x68A0); its +0xCC is the loader state
+// (0 idle, 1 queued, 2 in flight, 3 loaded from server, 4 default built, 6 failed).
+static constexpr uintptr_t OFFSET_ProfileLoaderPtr       = 0x68A0;
+static constexpr uintptr_t OFFSET_ProfileLoaderState     = 0xCC;
+
+// ---------------------------------------------------------------------------
+// Profile blob progress counters (mapped 2026-12-16 for the rollback check in
+// src/Network/ProfileSync.cpp; ledger docs/Decompilation/ProfileSync.md).
+//
+// 64 per-character rows of 0x180 bytes from blob+0xD4 (row = the game's character id,
+// 0 Ragna .. 35 Jubei; DCodeBlobReset only gives the first 40 their default rank).
+// The match-result recorder FUN_004A9DE0 calls exactly one writer per match:
+//   kind 0 (ranked)  FUN_004A1CA0: row+0x24[opp]++, and on a win row+0xA4[opp]++, the
+//                    streaks (+0xCC/+0xD0 global, row+0x1C/+0x20 per character) and
+//                    +0xC8 += FUN_004BDFB0 (100 x n, at most 20000), capped at 999999999.
+//                    The rank itself (row+0x00) goes up or down via FUN_004BE4B0/4BE320.
+//   kind 1 / 4       FUN_004A1C60: row+0x0C++, on a win row+0x10++.
+//   kind 3           FUN_004A1C20: row+0x14++, on a win row+0x18++.
+// Nothing else writes these fields except the whole-blob reset/download, so every one of
+// them only grows: a lower value after a download means the profile was wiped or rolled
+// back. NOT monotonic: the rank (row+0x00), the current streaks (+0xCC, row+0x1C, reset by a
+// loss) and +0xC0 (disconnect points, charged before every match).
+// The D-Code card FUN_0062B390 shows the ranked pair as the sums of the two u16 arrays
+// (FUN_004A11F0 / FUN_004A1310) when the room's +0x278 kind is 3, row+0x0C/+0x10 for kinds
+// 0-2 and row+0x14/+0x18 for kind 4.
+// Verified on a real profile (C:\BBCF_Archive\profile_safety, Kam's account): Kokonoe
+// (row 24) ranked arrays sum to 3353 matches / 1502 wins, the 3,353 the D-Code showed.
+// ---------------------------------------------------------------------------
+static constexpr uintptr_t OFFSET_ProfileRankedScore     = 0xC8;   // u32, grows on ranked wins
+static constexpr uintptr_t OFFSET_ProfileWinStreak       = 0xCC;   // u32, ranked, reset by a loss
+static constexpr uintptr_t OFFSET_ProfileBestWinStreak   = 0xD0;   // u32, never lower
+static constexpr uintptr_t OFFSET_ProfileCharRows        = 0xD4;
+static constexpr size_t    SIZE_ProfileCharRow           = 0x180;
+static constexpr int       COUNT_ProfileCharRows         = 64;
+static constexpr uintptr_t OFFSET_CharRowRank            = 0x00;   // packed rank, up and down
+static constexpr uintptr_t OFFSET_CharRowPlayerMatches   = 0x0C;   // u32, kinds 1/4
+static constexpr uintptr_t OFFSET_CharRowPlayerWins      = 0x10;
+static constexpr uintptr_t OFFSET_CharRowOtherMatches    = 0x14;   // u32, kind 3
+static constexpr uintptr_t OFFSET_CharRowOtherWins       = 0x18;
+static constexpr uintptr_t OFFSET_CharRowWinStreak       = 0x1C;   // ranked, reset by a loss
+static constexpr uintptr_t OFFSET_CharRowBestWinStreak   = 0x20;
+static constexpr uintptr_t OFFSET_CharRowRankedMatchesVs = 0x24;   // u16[64] by opponent
+static constexpr uintptr_t OFFSET_CharRowRankedWinsVs    = 0xA4;   // u16[64] by opponent
+static constexpr uintptr_t ADDR_ProfileRecordMatchResult = 0x000A9DE0; // FUN_004A9DE0
+static constexpr uintptr_t ADDR_ProfileAddRankedResult   = 0x000A1CA0; // FUN_004A1CA0
+static constexpr uintptr_t ADDR_ProfileAddPlayerResult   = 0x000A1C60; // FUN_004A1C60
+static constexpr uintptr_t ADDR_ProfileAddOtherResult    = 0x000A1C20; // FUN_004A1C20
 
 // ---------------------------------------------------------------------------
 // Lobby avatar: the profile-blob fields are a MIRROR, not the source of truth
@@ -1127,6 +1260,49 @@ static constexpr uintptr_t OFFSET_PalObj_DataDup             = 0x81C;
 static constexpr uintptr_t OFFSET_PalObj_Width               = 0x101C;
 static constexpr uintptr_t OFFSET_PalObj_Bpp                 = 0x1020;
 static constexpr uintptr_t ADDR_BattleSceneGet               = 0x0015C540; // FUN_0055C540
+
+// Player palette storage, as the rewrite uses it (2026-10-18, docs/Decompilation/Palettes.md).
+// BattleScene+0x2B8 holds three PlayerResSlot owners of 0x20BDC bytes: 0 = P1, 1 = P2, 2 = shared
+// effects (never a 24-colour character container). At the GetPalBaseAddresses hook site ECX is the
+// owner, so its slot is (ecx - (BattleScene+0x2B8)) / 0x20BDC. owner+0x830 is the palette container
+// (AADX_CDynamicTextureList); the battle destructor zeroes it (FUN_0055C9E0) before freeing it, so
+// reading it live is how a stale container is detected. Sub colour*8+file is an AA_CPalette.
+//
+// Redraw: AADX_CDynamicTextureList::Bind (FUN_0044C880) skips the GPU upload iff
+// container+0x40 == sub && pal+0xC == 0. Writing a palette therefore needs pal+0xC = 1 AND
+// container+0x40 = -1 (the engine writes -1 itself in OnResetDevice, FUN_0044C360); dirty alone is
+// cleared by any PalObjCopy that reads from the player palette before the draw.
+static constexpr uintptr_t OFFSET_BattleScene_PlayerResSlots = 0x2B8;
+static constexpr uintptr_t SIZE_PlayerResSlot                = 0x20BDC;
+static constexpr uintptr_t OFFSET_PlayerRes_PaletteCount     = 0x18;      // lookups clamp to sub 0 at or above this
+static constexpr uintptr_t OFFSET_PlayerRes_PaletteContainer = 0x830;
+static constexpr uintptr_t ADDR_DynamicTextureListVtable     = 0x00498C2C; // VA 0x00898C2C
+static constexpr uintptr_t OFFSET_TexList_LastUploadedSub    = 0x40;
+// Online mirror colour bump: `inc al; ...; cmp al,0Ch; sbb al,al; and al,[..]` wraps colour+1 to 0
+// at 12. These are the immediate bytes of the two `cmp al,0Ch` (3C 0C): Record_ResolveMirror
+// (FUN_0049A2F0, msg 0x13 on the room authority) and Room_AssembleMatchFromMembers (FUN_004989E0).
+static constexpr uintptr_t ADDR_MirrorColourWrapImm_Record   = 0x0009A31A; // VA 0x0049A31A
+static constexpr uintptr_t ADDR_MirrorColourWrapImm_Room     = 0x000995F1; // VA 0x004995F1
+// More colour slots (src/Palette/PaletteSlots.cpp, Palettes.md "More colour slots"). The same
+// immediates Geo's "Increase Palette Limit" exe patch changes, plus two battle hook sites.
+static constexpr uintptr_t ADDR_CssColourCursorUpWrap        = 0x0020CB76; // VA 0x0060CB76 cmp eax,17h (83 F8 17): last colour before wrapping to 0
+static constexpr uintptr_t ADDR_CssColourCursorDownWrap      = 0x0020CC2B; // VA 0x0060CC2B mov [esi+edi*4+0A14h],17h: 0 - 1 wraps to this
+static constexpr uintptr_t ADDR_CssDotBakeColourCount        = 0x0021116E; // VA 0x0061116E push 18h: bake container capacity (one sub per colour)
+static constexpr uintptr_t ADDR_CssDotBakeLoopEnd            = 0x002111FD; // VA 0x006111FD cmp edi,0C0h: pac entry index (colour*8) loop end
+static constexpr uintptr_t ADDR_ColourUnlockPast24           = 0x000B9C7C; // VA 0x004B9C7C xor eax,eax: FUN_004B9A00 "colour >= 24 is locked"
+static constexpr uintptr_t ADDR_PaletteContainerAddEntry     = 0x001B6420; // FUN_005B6420 thiscall(owner, name, hpal, 1) ret 0xC
+static constexpr uintptr_t ADDR_FpacGetEntryName             = 0x00057A50; // FUN_00457A50 thiscall(reader, index) ret 4
+static constexpr uintptr_t ADDR_LoadCharRes_AfterPalLoop     = 0x00167F83; // VA 0x00567F83 lea ecx,[ebp-2E4h]: after the pal.pac AddEntry loop; edi = owner, [ebp-2DCh] = reader
+static constexpr uintptr_t ADDR_DescApply_ClampP1Colour      = 0x0029DEE5; // VA 0x0069DEE5 cmp [eax+8],18h / jb: Desc_ApplyToLiveSlots clamp, eax = P1 slot block, ebx = desc
+static constexpr uintptr_t ADDR_DescApply_ClampP1Skip        = 0x0029DEFB; // VA 0x0069DEFB the jb's target (colour kept)
+// Room_SendCharSelect (FUN_0049DD90) stdcall(side, char, colour, option, ...) ret 0x2C: every msg 0x13
+// "char select" (player room / lobby confirm 0x0060D930 / 0x0060DDF0, ranked state 0x33 and rematch
+// 0x004AF1A0) goes out through it. Entry `55 8B EC 83 EC 18`; [esp+4] side, [esp+0Ch] colour (byte).
+static constexpr uintptr_t ADDR_RoomSendCharSelect           = 0x0009DD90;
+static constexpr uintptr_t OFFSET_Desc_ColourP1              = 0x3C4;
+static constexpr uintptr_t OFFSET_Desc_ColourP2              = 0x430;
+static constexpr uintptr_t OFFSET_Engine_GameMode            = 0x108;      // 0x0B = replay theater (Desc_ApplyToLiveSlots' own test)
+static constexpr uintptr_t OFFSET_Container_SubCapacity      = 0x8;        // FUN_00411FB0 sets it; FUN_00412050 refuses past it
 static constexpr uintptr_t ADDR_ResourceRegistryGet          = 0x0000E6B0; // FUN_0040E6B0
 static constexpr uintptr_t ADDR_EntityReserveCustomPalette   = 0x00191BC0; // FUN_00591BC0(this, bool)
 static constexpr uintptr_t ADDR_EntityRefreshCustomPalette   = 0x001787E0; // FUN_005787E0(this)
@@ -1137,3 +1313,133 @@ static constexpr uintptr_t ADDR_PalObjCopy                   = 0x00052C60; // FU
 static constexpr uintptr_t ADDR_PalObjSetEntry               = 0x00052DE0; // FUN_00452DE0(index, color)
 static constexpr uintptr_t ADDR_RenderPaletteChooser         = 0x001A6C80; // FUN_005A6C80
 static constexpr uintptr_t ADDR_PlatLightCmdCompare          = 0x001B2B7F; // "PT_Light" - reads +0x358, writes no colors
+
+// GGPO rollback re-simulation (PC performance panel, src/Game/PerformanceMonitor.h).
+// Sync::AdjustSimulation(this=Sync, seek_to): LoadFrame(seek_to), then advance_frame (0x783EB0)
+// once per frame back up to [Sync+0xF4] (_framecount). Depth <= 8. Exactly two callers; the
+// mod redirects the rel32 of both calls to a timer, it does not hook the function itself.
+static constexpr uintptr_t ADDR_GgpoSyncAdjustSimulation      = 0x003821C0; // FUN_007821C0, __thiscall, ret 4
+static constexpr uintptr_t ADDR_GgpoAdjustSimCall_CheckSim    = 0x00382379; // E8 in Sync::CheckSimulation (FUN_00782360)
+static constexpr uintptr_t ADDR_GgpoAdjustSimCall_Disconnect  = 0x0037D233; // E8 in the disconnect adjust (FUN_0077D1B0)
+
+// Boot sequence (docs/Decompilation/Menus.md "Boot"): one state machine, ticked once per frame by
+// the boot scene FUN_005F8920 with ecx = [DCodeDlcHolder()+0x298C]. States: 0 ESRB logo, 2/1
+// corporate logos, 4 opening movie, 3 title "press start", 7 attract CM; 5/6/8 = done (6 = go to
+// the main menu). Automation (src/Core/Automation.h) redirects the one call to skip 0 -> 3.
+static constexpr uintptr_t ADDR_BootSequenceTick              = 0x001F9810; // FUN_005F9810, fastcall(boot) -> bool done
+static constexpr uintptr_t ADDR_BootSequenceTickCall          = 0x001F8959; // E8 in FUN_005F8920
+
+// Connection badges (src/Network/ConnectionBadgeMs.h, docs/Decompilation/Lobby_F_MatchmakingUI.md
+// "Connection (Delay) badges"). The 0-4 badges are icon.hip cells 0x30+tier drawn by Icon_Draw;
+// every badge site calls Net_RttToDelayTier right before. The mod redirects the rel32 of those
+// calls only (never the functions), so matchmaking logic that also uses the tier is untouched.
+static constexpr uintptr_t ADDR_Net_RttToDelayTier            = 0x000A6620; // FUN_004A6620, thiscall(task, int rttMs), ret 4
+static constexpr uintptr_t ADDR_Icon_Draw                     = 0x0028FCB0; // FUN_0068FCB0, cdecl, 11 args (font, index, x, y, z, layer, argb, 1, 0, 1, 0)
+static constexpr uintptr_t ADDR_Text_DrawTemp                 = 0x00255060; // FUN_00655060, cdecl, 12 args (x, y, z, layer, text, argb, 1, 0, 0, sx, sy, 0)
+static constexpr uintptr_t ADDR_BadgeTierCall_PlayerRooms     = 0x00257CEA; // in PlayerRoomList_DrawRows
+static constexpr uintptr_t ADDR_BadgeDrawCall_PlayerRooms     = 0x00257D7C;
+static constexpr uintptr_t ADDR_BadgeTierCall_RankedList      = 0x00261B62; // in RankedList_DrawRows
+static constexpr uintptr_t ADDR_BadgeDrawCall_RankedList      = 0x00261BE1;
+static constexpr uintptr_t ADDR_BadgeTierCall_LobbyPlate      = 0x0030CCD0; // in Lobby_GetMemberDelayTier
+static constexpr uintptr_t ADDR_BadgeDrawCall_LobbyPlate      = 0x0032817B; // in Lobby_DrawMemberPlate (also the crown, index 0x76)
+static constexpr uintptr_t ADDR_BadgeTierCall_Lobby745EC0     = 0x00346B9B;
+static constexpr uintptr_t ADDR_BadgeDrawCall_Lobby745EC0     = 0x00346BA9;
+static constexpr uintptr_t ADDR_BadgeTierCall_Lobby7486E0     = 0x00348F09;
+static constexpr uintptr_t ADDR_BadgeDrawCall_Lobby7486E0     = 0x00348F17;
+static constexpr uintptr_t ADDR_BadgeTierCall_MatchFound      = 0x000A37C2; // in Automatch_DrawMatchFound (LineS..LineD glyph)
+static constexpr uintptr_t ADDR_BadgeDrawCall_MatchFound      = 0x000A3A73;
+
+// GGPO network stats (read-only, PC performance / connection section of the online window).
+// [base+ADDR_RollbackSessionManagerPtr] points at the netplay wrapper (static object, VA
+// 0xA5BD08): +0 GGPOSession* = the GGPO backend, +4 the game's state-save interface, +8 the
+// desync checker, +0xC GGPOSessionCallbacks (seen in four crash dumps). For a
+// player the backend is a Peer2PeerBackend (vtable below; a spectator's backend is a different class).
+// Peer2PeerBackend::GetNetworkStats is FUN_0077D580 (vtable +0x20): endpoint for handle h is
+// [backend+0xA58] + (h-1)*0x5780, then SteamUdpProtocol::GetNetworkStats (FUN_0077FC90) copies
+// the fields below into GGPONetworkStats {send_queue_len, recv_queue_len, ping, kbps_sent,
+// (BBCF) frames since last confirmed, local_frames_behind, remote_frames_behind}.
+static constexpr uintptr_t ADDR_RollbackSessionManagerPtr     = 0x0142A920; // DAT_0182A920
+static constexpr uintptr_t ADDR_GgpoPeer2PeerBackendVtable    = 0x00585B7C; // VA 0x00985B7C
+static constexpr uintptr_t OFF_GgpoMgrBackend                 = 0x0;        // NOT +4 (that is the state interface)
+static constexpr uintptr_t OFF_GgpoBackendSyncLastConfirmed   = 0x62C;      // Sync(+0x53C)+0xF0
+static constexpr uintptr_t OFF_GgpoBackendSyncFrameCount      = 0x630;      // Sync(+0x53C)+0xF4
+static constexpr uintptr_t OFF_GgpoBackendEndpoints           = 0xA58;      // SteamUdpProtocol[]
+static constexpr uintptr_t OFF_GgpoBackendNumEndpoints        = 0x2176C;
+static constexpr uintptr_t SIZE_GgpoEndpoint                  = 0x5780;
+static constexpr uintptr_t OFF_GgpoEpUdp                      = 0x4;        // non-null = live peer
+static constexpr uintptr_t OFF_GgpoEpRoundTripMs              = 0x1850;     // set by OnQualityReply FUN_00780560
+static constexpr uintptr_t OFF_GgpoEpState                    = 0x1878;     // 2 = Running
+static constexpr uintptr_t OFF_GgpoEpLocalFrameAdvantage      = 0x1888;     // FUN_00781200: rtt*60/1000 + remote frame - local
+static constexpr uintptr_t OFF_GgpoEpRemoteFrameAdvantage     = 0x188C;     // from their quality report, FUN_00780580
+static constexpr uintptr_t OFF_GgpoEpPendingOutput            = 0x3498;     // unacked local inputs (send_queue_len)
+static constexpr uintptr_t OFF_GgpoEpLastRecvTimeMs           = 0x34F4;     // timeGetTime of the last valid msg, FUN_007804B0
+
+// Replay simulation (feature/replay-ai, src/Game/ReplayAi/ReplaySim.cpp).
+// SCENE_CBattle_Update 0x0056AFF0 runs one Battle_FrameTick(scene, 1) per frame (the call at
+// 0x0056B155) and, in replay playback, an extra Battle_FrameTick(scene, 0) when the game's fast
+// forward is held and the replay frame is more than 10 frames before the round's end.
+static constexpr uintptr_t ADDR_Battle_FrameTick              = 0x0016B1F0; // FUN_0056B1F0, thiscall(scene, int present), ret 4
+static constexpr uintptr_t ADDR_BattleUpdate_FrameTickCall    = 0x0016B155; // E8 in FUN_0056AFF0 (push 1 before it)
+static constexpr uintptr_t ADDR_ReplayManagerSingleton        = 0x0115B470; // returned by FUN_0069D2E0
+// The per-frame bump pool of 4x4 matrices (sprite node / bone matrices): a vector at VA 0x00A236C8
+// {begin, capacity (count), cursor (count used)}, its guard bit in 0x00A236D4. FUN_00410420(obj, n)
+// hands out n slots from the cursor (obj+0xC = first slot) - or, when the pool is full, obj+0xC =
+// -1, so FUN_0040FC60 then addresses (-1 + bone) * 64 bytes from the pool start and the matrix
+// copy FUN_00410900 writes in front of it (BBCF+0x1091A). The cursor goes back to 0 once per drawn
+// frame (FUN_004077E0 -> FUN_00410870(pool)); a fast-forward that runs many ticks in one frame
+// must give each tick the cursor the frame started with (ReplaySim).
+static constexpr uintptr_t ADDR_MatrixPool                    = 0x006236C8; // VA 0x00A236C8
+static constexpr uintptr_t ADDR_MatrixPoolGuard               = 0x006236D4; // VA 0x00A236D4, bit 0 = constructed
+static constexpr uintptr_t OFFSET_ReplayManager_PlaybackFrame = 0x64ED8;    // replay frame within the round
+static constexpr uintptr_t OFFSET_ReplayManager_PlaybackState = 0x64EE0;    // replay transport: 0 playing, 1 paused, 2 fast forward (getter 0x0069D370)
+static constexpr uintptr_t OFFSET_ReplayData_RoundLength      = 0x488;      // replay data (manager + 8): frames of round r at +0x488 + (r-1)*0xA0
+static constexpr int       REPLAY_ROUND_RECORD_SIZE           = 0xA0;
+static constexpr uintptr_t OFFSET_BattleScene_RoundNumber     = 0x62B84;    // 1-based round
+static constexpr uintptr_t OFFSET_BattleScene_InputSides     = 0x62D8C;    // per-side input object (stride 0x1C), u16 battle word at +0 (BattleInputWrite -> InputSide_Update 0x005538F0)
+static constexpr int       BATTLE_INPUT_SIDE_STRIDE           = 0x1C;
+// Replay theater (scene 0x1A). Its menu object is static; SCENE_ReplayTheater_Update 0x006C3320
+// runs ReplayTheater_MenuTick 0x006C2AB0 on it and leaves the scene when that returns 0.
+// [0] chosen replay (< 0 = back to the main menu, read by the Leave 0x006C2960), [1] leave
+// countdown (-1 idle; counts down, leaves at < 1 once 0x006C3E10 is clear), [3] file load
+// running (SaveSeq), [4] "play this replay?" prompt open, [6] favourite prompt open.
+// The theater's own play path, after the file load: Battle_CopyInputs(manager), 0x00672B10(),
+// [1] = 30 + Fade_StartOut(30).
+static constexpr uintptr_t ADDR_ReplayTheaterMenu             = 0x01304B90; // VA 0x01704B90
+static constexpr uintptr_t ADDR_Battle_CopyInputs             = 0x0029CA10; // FUN_0069CA10, thiscall(replay manager): replay buffer -> replay
+static constexpr uintptr_t ADDR_ReplayTheater_PrePlay         = 0x00272B10; // FUN_00672B10, thiscall(obj) on [HudObjectManager + 0x29C4]: stops 4 sub-objects at +0x68, stride 0x15D90 (0x00599E30(0))
+static constexpr uintptr_t OFFSET_HudObjectManager_TheaterObj = 0x29C4;
+static constexpr uintptr_t ADDR_Fade_StartOut                 = 0x000C97B0; // FUN_004C97B0, cdecl(int frames)
+static constexpr uintptr_t OFFSET_ReplayManager_ReplayBuffer  = 0x54ED8;    // a whole replay file (64 KiB) as read from disk
+static constexpr uintptr_t ADDR_EngineSingleton               = 0x008903B0; // VA 0x00C903B0 (GetCharSelectStruct)
+static constexpr uintptr_t OFFSET_Engine_SceneRequest         = 0x2558;     // 2 main menu, 7 replay theater, ...
+static constexpr uintptr_t OFFSET_Engine_TransitionLock       = 0x255C;
+static constexpr uintptr_t OFFSET_Engine_SceneStep            = 0x2600;     // 9 = running
+static constexpr uintptr_t ADDR_ReplayTheater_Leave           = 0x2C2960;   // FUN_006C2960, fastcall(scene): the theater's Leave; with menu[0] >= 0 it sets the match up from the replay header (mode 0xB, sides, Desc_ApplyToLiveSlots) and +0x110 = 0xE
+static constexpr uintptr_t ADDR_FadeManager                    = 0x8ACF34;   // static fade manager (getter 0x00494EF0); layer n at [+4 + n*4]: +4 duration, +0xC elapsed, +0x10 active, +0x14 direction (0 = out)
+// The game's 60 FPS frame limiter (FUN_0044F790, called from the main loop 0x0043B780 on the
+// static object 0x00A5BE38 that FUN_0044F640 returns): it sleeps until frames-since-restart
+// (+0x2F8) * period (+8, 16666 us) have passed on the timer object at +0 (elapsed = now - timer
+// +0x10), skipped entirely while +0x20 != 0, and restarts the timer once a second has passed.
+// Loading is paced by it: the battle loader submits and collects its files once per frame.
+static constexpr uintptr_t ADDR_FrameLimiter                   = 0x65BE38;
+static constexpr uintptr_t OFFSET_FrameLimiter_Disabled        = 0x20;
+static constexpr uintptr_t OFFSET_FrameLimiter_FrameCount      = 0x2F8;
+static constexpr uintptr_t ADDR_HqTimer_Restart                = 0x0F0D0;    // FUN_0040F0D0, fastcall(timer): start = now
+static constexpr uintptr_t ADDR_Zlib_Uncompress               = 0x414AA0;   // FUN_00814AA0, cdecl uncompress(dest, destLen*, src, srcLen): the file reader thread's decompression (call at 0x0044FEEF); ~600 ms and ~160 MB out per battle load
+static constexpr uintptr_t OFFSET_Engine_NextScene            = 0x110;      // scene the engine goes to when the current one ends (0xE VS splash, 0xF battle)
+static constexpr uintptr_t ADDR_MatchPhase                    = 0x00E1968C; // VA 0x0121968C match phase, +4 sub (Automation kMatchState)
+// Present block of Battle_FrameTick (runs only with present = 1).
+static constexpr uintptr_t ADDR_FadeManagerGet                = 0x00094EF0; // FUN_00494EF0, cdecl() -> fade manager
+static constexpr uintptr_t ADDR_FadeManager_Update            = 0x00094C60; // FUN_00494C60, fastcall(fade): 10 fade objects vt+0xC, HUD layer 1, full-screen quad when +0x30
+static constexpr uintptr_t ADDR_HudObjectManagerGet           = 0x00243B40; // FUN_00643B40 (archive name DCodeDlcHolder), cdecl() -> HUD/effect object manager
+static constexpr uintptr_t ADDR_HudObjects_UpdateLayer        = 0x002428E0; // FUN_006428E0, thiscall(mgr, layer), ret 4: vt+0xC of each live object in list +0x714 + layer*0xC
+// Sprite rendering (docs/Decompilation/SpriteRendering.md); the hat editor's HatRenderer patches the
+// three call sites (developer builds only).
+static constexpr uintptr_t ADDR_Entity_BuildDrawList          = 0x0019F630; // FUN_0059F630, thiscall(entity, record, desc, mode, index, flag, skipChunks), ret 18h
+static constexpr uintptr_t ADDR_Entity_Draw_MainBuildCall     = 0x001A252F; // 0x005A252F: call Entity_BuildDrawList for the main draw (mode 0)
+static constexpr uintptr_t ADDR_Entity_BuildDrawList_MatrixCall = 0x0019FDD7; // 0x0059FDD7: final D3DXMatrixMultiply of the entity matrix ([ebp-160h])
+static constexpr uintptr_t ADDR_SpriteBatch_AddQuad           = 0x0000D570; // FUN_0040D570, cdecl 21 args: records command 0x100C (0xAC-byte payload)
+static constexpr uintptr_t ADDR_RenderCmdBuffer               = 0x006135D4; // VA 0x00A135D4 {base, capacity, used, read}
+static constexpr uintptr_t ADDR_RenderCmd_SpriteQuad          = 0x00046760; // FUN_00446760, thiscall(renderer, payload): command 0x100C -> draw item, sorted insert
+static constexpr uintptr_t ADDR_RenderItem_Draw               = 0x00047860; // FUN_00447860, thiscall(renderer, item), ret 4: states, effect technique, DrawIndexedPrimitive
+static constexpr uintptr_t ADDR_RenderList_DrawItemCall       = 0x000492FD; // 0x004492FD: call RenderItem_Draw for kind-0 items in RenderList_DrawQueue

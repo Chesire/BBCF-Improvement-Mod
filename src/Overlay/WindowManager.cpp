@@ -1,6 +1,18 @@
-﻿#include "WindowManager.h"
+﻿#include "Audio/JukeboxLibrary.h"
+#include "Audio/RebellionIII.h"
+#include "Game/ReplayAi/BotNotes.h"
+#include "Game/ReplayAi/ReplaySim.h"
+#include "WindowManager.h"
+#include "Overlay/TestUi.h"
+#include "Game/ReplayAi/BotBuilder.h"
+#include "Core/LaaStress.h"
+#include "Core/TestProbes.h"
+#include "Core/LaaExe.h"
+#include "Input/LocalInputManager.h"
 
 #include "Branding.h"
+#include "SteamAvatars.h"
+#include "Palette/ColourSlotArt.h"
 #include "Palette/PaletteThumbnails.h"
 #include "fonts.h"
 #include "NotificationBar/NotificationBar.h"
@@ -15,6 +27,9 @@
 #include "Window/NetworkSquareColorWindow.h"
 #include "Window/ScrWindow.h"
 #include "Window/Ranked/RankedProgressWindow.h"
+#include "Window/RoomWindow.h"
+#include "Window/PerfStatsWindow.h"
+#include "Window/ConnectionIcons.h"
 #include "Window/UnlimitedPlaybackWindow.h"
 #include "Window/WinePopupWindow.h"
 
@@ -22,11 +37,21 @@
 #include "Game/OnlineInputDelay.h"
 #include "Game/TasManager.h"
 #include "Game/ReplayPauseHud.h"
+#include "Game/DesyncChecksumFix.h"
+#include "Game/ReplayFiles/ReplayLinks.h"
+#include "Overlay/Window/ReplayDBPopupWindow.h"
+#include "Overlay/Window/MusicSharePopupWindow.h"
+#include "Overlay/Window/SetupWizardWindow.h"
+#include "Overlay/Window/DisplayConfirm.h"
+#include "Overlay/Window/ProfileRollbackPrompt.h"
+#include "Network/ResultUpload.h"
+#include "Overlay/Window/InterfaceSettingsPage.h"
 #include "Game/gamestates.h"
 #include "Game/FrameStallDiagnostics.h"
 #include "Game/FrameStallWatchdog.h"
 #include "Network/LobbyAvatarManager.h"
 #include "Network/LobbyLinkManager.h"
+#include "Game/NetplayArenaKeeper.h"
 #include "Game/ReplayTakeover/ReplayTakeoverFeatureFlags.h"
 
 #if BBCF_ENABLE_UNLIMITED_REPLAY_TAKEOVER
@@ -41,6 +66,7 @@
 #include "Core/logger.h"
 #include "Core/RuntimePlatform.h"
 #include "Core/Settings.h"
+#include "Overlay/Seasonal.h"
 #include "Core/SystemSpecsLogger.h"
 #include "Core/WineCheck.h"
 #include "Core/utils.h"
@@ -48,6 +74,13 @@
 #include "Audio/MusicManager.h"
 #include "Audio/BgmReplacementManager.h"
 #include "Updater/UpdateCoordinator.h"
+#include "Overlay/Widget/StageSelectWidget.h"
+#include "Overlay/Widget/MusicSelectWidget.h"
+#include "Overlay/Widget/LobbyAvatarMaker.h"
+#ifdef BBCF_DEV_TOOLS
+#include "Overlay/Window/HatEditor/HatEditorWindow.h"
+#endif
+#include "Game/HatRenderer.h"
 
 #include "imgui_utils.h"
 
@@ -56,9 +89,42 @@
 #include <imgui_impl_win32.h>
 #include <imgui_internal.h>
 #include <cstdio>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <ctime>
 
 #define DEFAULT_ALPHA 0.87f
+
+// Mod GUI scale (ModGuiScale; the Interface page previews it while open): fonts through ImGui's main
+// font scale, spacing from the style as it was first seen, scaled. Colours are kept from the live
+// style (other windows change them), so only sizes come from the snapshot.
+static void ApplyGuiScale()
+{
+	static bool s_haveBase = false;
+	static ImGuiStyle s_base;
+	static float s_applied = 1.0f;
+	float want = InterfaceSettingsPage::PreviewGuiScale();
+	if (want <= 0.0f)
+		want = Settings::settingsIni.modGuiScale;
+	want = (std::max)(0.5f, (std::min)(3.0f, want));
+	ImGuiStyle& style = ImGui::GetStyle();
+	if (!s_haveBase)
+	{
+		s_base = style;
+		s_haveBase = true;
+	}
+	if (std::fabs(want - s_applied) < 0.001f)
+		return;
+	ImGuiStyle scaled = s_base;
+	scaled.ScaleAllSizes(want);
+	memcpy(scaled.Colors, style.Colors, sizeof(style.Colors));
+	scaled.Alpha = style.Alpha;
+	scaled.FontScaleDpi = style.FontScaleDpi;
+	scaled.FontScaleMain = want;
+	style = scaled;
+	s_applied = want;
+}
 
 
 // Fixed ImGui coordinate space requested by the 'viewport' setting, or (0,0) to follow the
@@ -321,7 +387,10 @@ static void LogOverlayInputState(int openWindows)
 	static unsigned long long s_modalSinceMs = 0;
 	static bool s_modalWarned = false;
 	static char s_warnedModal[128] = { 0 };
-	if (modal == nullptr)
+	// The website-replay question (ReplayLinks) holds the clicks and the keyboard on purpose,
+	// centred on screen until it is answered: not a stuck modal, so neither warning is written.
+	const bool deliberate = modal != nullptr && modalOnScreen && ReplayLinks::PromptOpen();
+	if (modal == nullptr || deliberate)
 	{
 		s_modalSinceMs = 0;
 		s_modalWarned = false;
@@ -352,7 +421,7 @@ static void LogOverlayInputState(int openWindows)
 	// recognise my inputs", which reads like a broken keyboard hook and is not one.
 	static unsigned long long s_kbSinceMs = 0;
 	static bool s_kbWarned = false;
-	if (!io.WantCaptureKeyboard)
+	if (!io.WantCaptureKeyboard || deliberate)
 	{
 		s_kbSinceMs = 0;
 		s_kbWarned = false;
@@ -487,6 +556,8 @@ bool WindowManager::Initialize(void* hwnd, IDirect3DDevice9* device)
 	PaletteEditorWindow::RegisterLayoutSettings();
 	MainMenu::RegisterLayoutSettings();
 	ReplayExtras::RegisterLayoutSettings();
+	RoomWindow::RegisterLayoutSettings();
+	PerfStatsWindow::RegisterLayoutSettings();
 
 	m_initialized = ImGui_ImplWin32_Init(hwnd) && ImGui_ImplDX9_Init(device);
 	if (!m_initialized)
@@ -504,6 +575,7 @@ bool WindowManager::Initialize(void* hwnd, IDirect3DDevice9* device)
 	// After the ImGui DX9 backend, which is what proves the device is usable.
 	Branding::Initialize(device);
 	PaletteThumbnails::Initialize(device);
+	SteamAvatars::Initialize(device);
 
 	m_pLogger = g_imGuiLogger;
 
@@ -519,26 +591,10 @@ bool WindowManager::Initialize(void* hwnd, IDirect3DDevice9* device)
         m_windowContainer = new WindowContainer();
 
         const bool wineLikely = WineCheck();
-        if (wineLikely || !IsSafeToUseControllerHooks())
-        {
-                if (!Settings::settingsIni.ForceEnableControllerSettingHooks && Settings::settingsIni.EnableControllerHooks)
-                {
-                        LOG(1, "Wine/Proton detected; disabling hooks that break under Wine.\n");
-                        Settings::changeSetting("EnableControllerHooks", "0");
-                        Settings::settingsIni.EnableControllerHooks = 0;
-                }
-
-                // Asked once, ever. Neither button used to record anything the open
-                // condition looked at, so a Linux user was handed the same modal on every
-                // single launch with no way to answer it for good short of setting the
-                // force flag - which is the unsupported option the prompt exists to warn
-                // them about.
-                if (!Settings::settingsIni.ForceEnableControllerSettingHooks &&
-                    !Settings::settingsIni.wineControllerPromptAnswered)
-                {
-                        m_windowContainer->GetWindow<WinePopupWindow>(WindowType_WinePopup)->Open();
-                }
-        }
+        // The Wine/Proton controller prompt is gone with the gate it explained (RuntimePlatform.cpp,
+        // IsSafeToUseControllerHooks); the one-time settings migration runs in BBCF_IM_Start.
+        (void)wineLikely;
+        const bool askWine = false;
 
         ImGui::StyleColorsDark();
 	ImGuiStyle& style = ImGui::GetStyle();
@@ -551,24 +607,31 @@ bool WindowManager::Initialize(void* hwnd, IDirect3DDevice9* device)
 
 	float unicodeFontSize = 18;
 
-	if (Settings::settingsIni.menusize == 1)
+	const int menuSize = Settings::EffectiveMenuSize();
+	if (menuSize == 1)
 	{
 		ImFont* font = ImGui::GetIO().Fonts->AddFontFromMemoryCompressedBase85TTF(TinyFont_compressed_data_base85, 10);
 		unicodeFontSize = 14;
 	}
-	else if (Settings::settingsIni.menusize == 3)
+	else if (menuSize == 3)
 	{
 		ImGui::GetIO().Fonts->AddFontFromMemoryCompressedTTF(DroidSans_compressed_data, DroidSans_compressed_size, 20);
 		unicodeFontSize = 25;
 	}
-	else if (Settings::settingsIni.menusize == 4)
+	else if (menuSize == 4)
 	{
 		ImGui::GetIO().Fonts->AddFontFromMemoryCompressedTTF(DroidSans_compressed_data, DroidSans_compressed_size, 30);
 		unicodeFontSize = 35;
 	}
 	else
 	{
-		ImGui::GetIO().Fonts->AddFontDefault();
+		// 13 is the size AddFontDefault picks by itself; passing it explicitly is what lets the
+		// Unicode font below merge in at its own size. Left implicit, ImGui 1.92 asserts in
+		// AddFont (imgui_draw.cpp "Cannot use MergeMode with an explicit reference size"), which
+		// aborted every Debug build at boot. Renders the same: the flag only feeds that assert.
+		ImFontConfig defaultConfig;
+		defaultConfig.SizePixels = 13.0f;
+		ImGui::GetIO().Fonts->AddFontDefault(&defaultConfig);
 	}
 
 	// Add Unicode font
@@ -627,14 +690,40 @@ bool WindowManager::Initialize(void* hwnd, IDirect3DDevice9* device)
 	StartAsyncUpdateCheck();
 	//StartAsyncReplayUpload();
 
-	if (g_modVals.uploadReplayData == -1)
+	// The start-up questions. A new player (none answered yet) gets them all in the setup
+	// wizard; anyone else gets a popup for each one still open, one at a time, in the order of
+	// WindowContainer::ShouldDeferExclusivePopup.
+	if (SetupWizardWindow::IsNewPlayer())
 	{
-		m_windowContainer->GetWindow(WindowType_ReplayDBPopup)->Open();
+		m_windowContainer->GetWindow<SetupWizardWindow>(WindowType_SetupWizard)->Start(askWine);
 	}
-
-	if (Settings::settingsIni.allowPaletteDownloads == -1)
+	else
 	{
-		m_windowContainer->GetWindow(WindowType_PaletteSharePopup)->Open();
+		if (ReplayDBPopupWindow::ShouldAskAtStart())
+		{
+			m_windowContainer->GetWindow<ReplayDBPopupWindow>(WindowType_ReplayDBPopup)->OpenAtStart();
+		}
+
+		if (askWine)
+		{
+			m_windowContainer->GetWindow<WinePopupWindow>(WindowType_WinePopup)->Open();
+		}
+
+		if (MusicSharePopupWindow::ShouldAskAtStart())
+		{
+			m_windowContainer->GetWindow(WindowType_MusicSharePopup)->Open();
+		}
+
+		if (Settings::settingsIni.allowPaletteDownloads == -1)
+		{
+			m_windowContainer->GetWindow(WindowType_PaletteSharePopup)->Open();
+		}
+
+		if (LaaExe::ShouldAsk())
+		{
+			m_windowContainer->GetWindow(WindowType_LargeAddressPopup)->Open();
+			LOG(1, "[LAA] Asking whether to run in 4 GB mode.\n");
+		}
 	}
 
 
@@ -701,6 +790,11 @@ void WindowManager::InvalidateDeviceObjects()
 	// Palette thumbnails are D3DPOOL_DEFAULT, so a reset invalidates them too. They are
 	// rebuilt lazily the next time the grid draws.
 	PaletteThumbnails::ReleaseAll();
+	SteamAvatars::ReleaseAll();
+#ifdef BBCF_DEV_TOOLS
+	HatEditorWindow::InvalidateDeviceObjects();   // the hat review grid's atlas pages
+#endif
+	HatRenderer::InvalidateDeviceObjects();   // the in-game hats' textures
 }
 
 void WindowManager::CreateDeviceObjects()
@@ -750,11 +844,16 @@ void WindowManager::Render()
 	// The "return to Character Select?" confirm dialog's message id only exists in the
 	// render-phase UI buffer, so the Jukebox has to sample it from here.
 	GetMusicManager().PollDialogRenderPhase();
+	GetMusicManager().NoteScene();
 	GetBgmReplacements().Update();
+	// Every frame on every screen (the game-frame hook does not run in menus): playlists ->
+	// replacements and the rotation.
+	JukeboxLibrary::Update();
 
 	// Sampled here rather than from the hitbox overlay so the entity catalogue is produced whether
 	// or not that window happens to be open.
-	EntityDiagnostics::Update();
+	if (!BotBuilder::Busy())
+		EntityDiagnostics::Update();
 
 	// One line whenever the game changes mode or state. Cheap - two integer compares per frame -
 	// and it gives anything reading the log a precise sync point, so an automated run can wait for
@@ -783,6 +882,7 @@ void WindowManager::Render()
 		// moment the match loads - but the match timer is pinned until the round starts, so the
 		// first tick down is the transition. Latched, because the timer also stands still during
 		// a pause, and reset whenever the match is left.
+		ReplaySim::OnRenderedFrame(state);
 		static int s_prevTimer = -1;
 		static bool s_roundLive = false;
 		const int timer = (state == 15 && g_gameVals.pMatchTimer) ? *g_gameVals.pMatchTimer : -1;
@@ -841,6 +941,14 @@ void WindowManager::Render()
 		const bool inReplayTheater =
 			g_gameVals.pGameMode && *g_gameVals.pGameMode == GameMode_ReplayTheater;
 		ReplayPauseHud::SetEnabled(wanted != 0 && inReplayTheater);
+
+		// Same mirror-and-gate for hiding the history columns: the branch it patches is in the
+		// replay HUD function, but that function has a second caller in another mode.
+		ReplayPauseHud::SetHideInputHistory(Settings::settingsIni.hideReplayInputHistory && inReplayTheater);
+
+		// Masks the local-only burst-hit flag out of the desync checksum, only when both players
+		// have the fix (mod against mod; DesyncChecksumFix.h says why). Written only on a change.
+		DesyncChecksumFix::SetEnabled(DesyncChecksumFix::BothSidesHaveFix());
 	}
 
 	if (g_interfaces.pSteamApiHelper->IsSteamOverlayActive())
@@ -880,13 +988,56 @@ void WindowManager::Render()
 	}
 	else
 	{
-		SetDisplaySizeOverride(0.0f, 0.0f);
+		// The game's own choice of resolution. When that is not the size of the window it is
+		// shown in (a 1920x1080 game on a 1600x900 screen), the overlay must be laid out in the
+		// game's resolution too: laid out in window pixels it was drawn into the larger picture
+		// and shrunk with it, so the menus covered only part of the screen and every click
+		// landed beside what it was aimed at. Same size: no override, as before.
+		float width = 0.0f, height = 0.0f;
+		IDirect3DSurface9* backBuffer = nullptr;
+		if (g_interfaces.pD3D9ExWrapper &&
+			SUCCEEDED(g_interfaces.pD3D9ExWrapper->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) && backBuffer)
+		{
+			D3DSURFACE_DESC desc;
+			if (SUCCEEDED(backBuffer->GetDesc(&desc)))
+			{
+				width = (float)desc.Width;
+				height = (float)desc.Height;
+			}
+			backBuffer->Release();
+		}
+		RECT client;
+		if (width > 0.0f && GetClientRect(g_gameProc.hWndGameWindow, &client) &&
+			(float)(client.right - client.left) == width && (float)(client.bottom - client.top) == height)
+			width = height = 0.0f;
+		SetDisplaySizeOverride(width, height);
+	}
+
+	// Keys whose release the Steam overlay swallowed (its Shift+Tab) stay "held" in ImGui forever,
+	// and a held Shift+Tab makes ImGui cycle focus through every widget at key-repeat rate. The game
+	// side of the same problem is handled in the local input system (c5f6337); this is the overlay's.
+	int releasedVks[8] = {};
+	const int releasedKeys = ImGui_ImplWin32_ReleaseKeysNotHeld(releasedVks, 8);
+	if (releasedKeys > 0)
+	{
+		char list[64] = {};
+		for (int i = 0; i < releasedKeys && i < 8; ++i)
+		{
+			char one[8];
+			sprintf_s(one, "%s0x%02X", i ? "," : "", releasedVks[i]);
+			strcat_s(list, one);
+		}
+		LOG(1, "[OverlayInput] released %d key(s) [%s] the overlay still held but Windows has reported "
+			"up for 200 ms (their release never arrived, e.g. eaten by the Steam overlay)\n", releasedKeys, list);
 	}
 
 	ImGui_ImplWin32_NewFrame();
 	ImGui_ImplDX9_NewFrame();
 	ApplyViewportOverride();
+	ApplyGuiScale();
+	TestUi::BeforeNewFrame();
 	ImGui::NewFrame();
+	Seasonal::NewFrame();
 
 	// Each window answers for itself, rather than a skip list of the ones known not to want
 	// a mouse. The overlays that only draw in specific game states answer no while they are
@@ -913,6 +1064,13 @@ void WindowManager::Render()
 
 
 	DrawAllWindows();
+	MainMenu::DrawFreezeToast();   // "paused by the mod, press C to unpause" while the freeze holds
+#ifdef BBCF_DEV_TOOLS
+	HatEditorWindow::Tick();         // autosave, test commands
+	HatEditorWindow::DrawInGame();   // "Show hat in game": the hats on the fighters
+	ColourSlotArt::DrawTestPreview(); // "ui.colours <character> [slot]": the colour-slot pictures
+#endif
+	BotNotes::Draw();   // Ctrl+C in a bot fight writes a note into its fight log
 
 	// Hotkey-triggered save/load runs here, in the same frame phase the buttons that used to
 	// be its only trigger ran in. See ScrWindow::RunPendingSaveStateRequests.
@@ -925,19 +1083,54 @@ void WindowManager::Render()
 	UnlimitedPlaybackManager::Instance().RunDeferredSetup();
 	DrawRankedProgressOverlayStandalone();
 	DrawNetworkSquareColorProgressStandalone();
+	DrawConnectionIconsStandalone(m_windowContainer->GetWindow(WindowType_Main)->IsOpen());
 	DrawUnlimitedPlaybackLoopSetupIndicatorStandalone();
+	RebellionIII::DrawOverGamePanel();   // the Strive panel over the game's own, while III is shown
 	DrawSaveStateSetupDelayStandalone();
 #if BBCF_ENABLE_UNLIMITED_REPLAY_TAKEOVER
 	DrawUnlimitedReplayTakeoverSetupDelayIndicatorStandalone();
 #endif
 	Updater::UpdateCoordinator::GetInstance().DrawSkippedLink();
 
+	ReplayLinks::DrawPrompt();   // a replay link from the website asking what to do (over everything)
+	DisplayConfirm::Draw();      // after a display-settings restart: keep them, or they go back
+	ProfileRollbackPrompt::Draw(); // the network profile came back wiped or rolled back: restore or keep
+	ResultUpload::DrawQuitPrompt(); // closing while a match result is still being saved
+	Seasonal::DrawGreeting();    // Dec 25 / Jan 1: a one-time greeting (popup on menus, notification elsewhere)
 	g_notificationBar->DrawNotifications();
 
+	// While a Ghost Bot build plays replays the game flashes through them at high speed: the
+	// screen behind the build window is darkened (flashing is rough for people with epilepsy,
+	// Toby 12-21). The background list is drawn under every window and over the game.
+	const bool buildPlaysReplays = BotBuilder::Busy();
+	if (buildPlaysReplays)
+		ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, IM_COL32(0, 0, 0, 235));
+
 	ImGui::Render();
+	// During a Replay AI build only its window is shown: the game is just a tool playing
+	// replays at high speed then. Everything was updated and laid out as always; the other
+	// windows' draw lists are dropped from what gets rendered.
+	if (buildPlaysReplays)
+	{
+		ImDrawData* drawData = ImGui::GetDrawData();
+		int kept = 0;
+		for (int i = 0; i < drawData->CmdLists.Size; ++i)
+		{
+			ImDrawList* list = drawData->CmdLists[i];
+			const char* owner = list->_OwnerName ? list->_OwnerName : "";
+			// The window and its children ("Replay AI###ReplayAi/..."), plus the foreground
+			// list that carries the software mouse cursor.
+			if (strstr(owner, "###ReplayAi") || strcmp(owner, "##Foreground") == 0 ||
+				(buildPlaysReplays && strcmp(owner, "##Background") == 0))
+				drawData->CmdLists[kept++] = list;
+		}
+		drawData->CmdLists.resize(kept);
+		drawData->CmdListsCount = kept;
+	}
 	g_overlayLastRenderTick = GetTickCount();
 	LogOverlayInputState(openWindowCount);
 	ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+	TestUi::AfterOverlay(g_interfaces.pD3D9ExWrapper);
 }
 
 void WindowManager::HandleButtons()
@@ -952,6 +1145,25 @@ void WindowManager::HandleButtons()
 	// press edges this call computes, so they all agree on what happened this frame.
 	// Gating (window focus, typing into an overlay text field) lives inside it.
 	HotkeyManager::Update();
+
+	// Keeps device state and the Controllers page live while the game is not ticking its
+	// controllers (loading screens); the game's own update polls first when it is, so this is
+	// usually a no-op. Keyboards stop reaching the game while an overlay text box has focus.
+	LocalInput::Manager::Get().SetOverlayWantsKeyboard(ImGui::GetIO().WantTextInput);
+	{
+		IWindow* database = m_windowContainer->GetWindow(WindowType_ReplayBrowser);
+#ifdef BBCF_DEV_TOOLS
+		IWindow* hatEditor = m_windowContainer->GetWindow(WindowType_HatEditor);   // its keys (A/D, Enter, Space...) are not the game's
+		const bool hatEditorOpen = hatEditor && hatEditor->IsOpen() && HatEditorWindow::Focused();
+#else
+		const bool hatEditorOpen = false;
+#endif
+		// (the bot-fight note box too: the Enter that saves a note used to pause the game)
+		LocalInput::Manager::Get().SetGameInputMuted((database && database->IsOpen()) || hatEditorOpen || BotBuilder::Busy() || BotNotes::IsOpen() ||
+			ReplayLinks::PromptOpen() || DisplayConfirm::PromptOpen() || ProfileRollbackPrompt::PromptOpen() || ResultUpload::QuitPromptOpen() ||
+			StagePickerOpen() || LobbyAvatarMaker::PickerOpen());   // their Esc closes them, and must not back out of the game's menus
+	}
+	LocalInput::Manager::Get().Tick(false);
 
 	// Save states and the replay-takeover load used to read their hotkeys from inside the
 	// buttons that trigger them, on mod-menu pages. That made a bind work only while the
@@ -972,14 +1184,52 @@ void WindowManager::HandleButtons()
 	MainMenu::TickFreezeAndStepHotkeys();
 	ReplayExtras::TickRewindHotkey();
 
-	if (HotkeyManager::WasPressed(HotkeyManager::Hotkey_ToggleMainWindow))
 	{
-		m_windowContainer->GetWindow(WindowType_Main)->ToggleOpen();
+		// The replay database covers the screen over the mod menu. The menu key only puts it
+		// away (with the menu): the next press brings it back where it was - its page, folder,
+		// list and scroll - instead of the mod menu. Only its own Close button closes it.
+		// (Put away it is closed for everything else, so the game gets its input back.)
+		IWindow* browser = m_windowContainer->GetWindow(WindowType_ReplayBrowser);
+		if (browser && browser->IsOpen())
+			m_replayDbHiddenByToggle = false;   // shown again some other way
+		IWindow* jukebox = m_windowContainer->GetWindow(WindowType_Jukebox);
+		if (HotkeyManager::WasPressed(HotkeyManager::Hotkey_ToggleMainWindow))
+		{
+			// The Jukebox open (from the menu or its own key): the menu key puts it away, with
+			// the menu, like the Jukebox's own key does (Kam 2026-12-15).
+			IWindow* party = m_windowContainer->GetWindow(WindowType_ListeningParty);
+			if ((jukebox && jukebox->IsOpen()) || (party && party->IsOpen()))
+			{
+				if (jukebox) jukebox->Close();
+				if (party) party->Close();   // the listening party window too (Kam 2026-12-15)
+				m_windowContainer->GetWindow(WindowType_Main)->Close();
+			}
+			else if (browser && browser->IsOpen())
+			{
+				browser->Close();
+				m_windowContainer->GetWindow(WindowType_Main)->Close();
+				m_replayDbHiddenByToggle = true;
+			}
+			else if (browser && m_replayDbHiddenByToggle)
+			{
+				browser->Open();
+				m_replayDbHiddenByToggle = false;
+			}
+			else
+				m_windowContainer->GetWindow(WindowType_Main)->ToggleOpen();
+		}
 	}
 
 	if (HotkeyManager::WasPressed(HotkeyManager::Hotkey_ToggleOnlineWindow))
 	{
 		m_windowContainer->GetWindow(WindowType_Room)->ToggleOpen();
+	}
+
+	// Ctrl+F2 by default. Modifiers match exactly, so this and plain F2 never both fire.
+	if (HotkeyManager::WasPressed(HotkeyManager::Hotkey_ToggleOnlinePerformance))
+	{
+		if (PerfStatsWindow* stats = m_windowContainer->GetWindow<PerfStatsWindow>(WindowType_PerfStats))
+			stats->ToggleFromHotkey();
 	}
 
 	if (HotkeyManager::WasPressed(HotkeyManager::Hotkey_ToggleHud) && g_gameVals.pIsHUDHidden)
@@ -992,6 +1242,8 @@ void WindowManager::HandleButtons()
 		IWindow* jukebox = m_windowContainer->GetWindow(WindowType_Jukebox);
 		const bool opening = !jukebox->IsOpen();
 		jukebox->ToggleOpen();
+		if (!opening)
+			if (IWindow* party = m_windowContainer->GetWindow(WindowType_ListeningParty)) party->Close();
 		if (opening)
 		{
 			GetMusicManager().StartCustomMusicDiscovery();
@@ -1021,6 +1273,12 @@ void WindowManager::HandleButtons()
 	// on the online room screen -- exactly where copying a room link has to work.
 	LobbyLinkManager::GetInstance().Tick();
 
+	// Puts the 100 MB address-space reserve back after the netplay arena or a big file
+	// buffer had to be given it. Cheap: one atomic load on almost every frame.
+	TickNetplayArenaKeeper();
+	LaaStress::Tick();
+	TestProbes::OnRenderFrame();
+
 	// Same reason as above: the lobby avatar only exists on menu screens, where the frame
 	// counter hook never fires.
 	LobbyAvatarManager::GetInstance().Tick();
@@ -1028,6 +1286,11 @@ void WindowManager::HandleButtons()
 
 void WindowManager::DrawAllWindows() const
 {
+	// While a Replay AI bot is being built its window is always up. Every other window still
+	// runs as usual (several do per-frame bookkeeping that game hooks rely on); they are only
+	// kept off the screen, by HideAllButReplayAi after ImGui::Render.
+	// (The Replay AI window draws its small progress window from Update whether or not its
+	// wizard is open.)
 	for (const auto& window : m_windowContainer->GetWindows())
 	{
 		if (!window.second)

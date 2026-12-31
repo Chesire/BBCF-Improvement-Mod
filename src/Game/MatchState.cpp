@@ -1,14 +1,19 @@
 #include "MatchState.h"
+#include "Palette/PaletteSlots.h"
+#include "Network/ResultUpload.h"
+#include "Game/ReplayAi/BotBuilder.h"
 
 #include "Audio/MusicManager.h"
 #include "Core/interfaces.h"
 #include "Core/logger.h"
+#include "Game/DesyncDiagnostics.h"
 #include "Game/gamestates.h"
 #include "Game/NetworkStallDiagnostics.h"
 #include "Game/Playbacks/UnlimitedPlaybackManager.h"
 #include "Game/ReplayFiles/ReplayFileManager.h"
 #include "Network/RankedListConnectionFilter.h"
 #include "Overlay/Window/PaletteEditorWindow.h"
+#include "Overlay/Window/Ranked/RankHistory.h"
 #include "Overlay/Window/Ranked/RankedListFilterWindow.h"
 #include "Overlay/Window/ReplayExtrasWindow.h"
 #include "Overlay/WindowContainer/WindowType.h"
@@ -68,24 +73,14 @@ namespace
 
 void MatchState::OnMatchInit()
 {
-	if (!WindowManager::GetInstance().IsInitialized())
-	{
-		return;
-	}
-
 	LOG(2, "MatchState::OnMatchInit\n");
 
-	RankedListConnectionFilter::GetInstance().OnMatchStarted();
-
-	GetMusicManager().OnMatchInit();
-
+	// Palettes run before the overlay check below. They do not need the overlay, and returning
+	// early used to skip palettes.ini and the online send for the whole session whenever the
+	// overlay failed to come up (no-GUI boots), which looked like "my palette doesn't load" to
+	// both players. See docs/Decompilation/Palettes.md.
 	const bool paletteManagerReady = ManagerReady(
 		g_interfaces.pPaletteManager, "pPaletteManager", g_loggedMissingPaletteManager);
-	if (paletteManagerReady)
-	{
-		g_interfaces.pPaletteManager->LoadPaletteSettingsFile();
-		g_interfaces.pPaletteManager->OnMatchInit(g_interfaces.player1, g_interfaces.player2);
-	}
 
 	// No room manager means there is no online session to reconcile against, which
 	// is the same answer IsRoomFunctional would give offline.
@@ -93,31 +88,57 @@ void MatchState::OnMatchInit()
 		ManagerReady(g_interfaces.pRoomManager, "pRoomManager", g_loggedMissingRoomManager) &&
 		g_interfaces.pRoomManager->IsRoomFunctional();
 
+	if (paletteManagerReady)
+	{
+		// palettes.ini is ours: offline it applies to both sides, online only to our own side
+		// (the opponent sends theirs) and to nobody when spectating.
+		bool applyIniP1 = true;
+		bool applyIniP2 = true;
+		if (roomFunctional)
+		{
+			const bool spectator = g_interfaces.pRoomManager->IsThisPlayerSpectator();
+			const uint16_t thisPlayerMatchPlayerIndex = g_interfaces.pRoomManager->GetThisPlayerMatchPlayerIndex();
+			applyIniP1 = !spectator && thisPlayerMatchPlayerIndex == 0;
+			applyIniP2 = !spectator && thisPlayerMatchPlayerIndex == 1;
+			DesyncDiagnostics::NoteMatchInitRole(spectator, spectator ? -1 : (int)thisPlayerMatchPlayerIndex);
+		}
+
+		// Online, an extra colour slot reaches the battle clamped to colour 1; only then may
+		// palettes.ini use the colour the player picked before that clamp.
+		PaletteSlots::BeginMatch(roomFunctional);
+		g_interfaces.pPaletteManager->LoadPaletteSettingsFile();
+		g_interfaces.pPaletteManager->OnMatchInit(g_interfaces.player1, g_interfaces.player2, applyIniP1, applyIniP2);
+	}
+
+	// Send our custom palette and show the ones already received. Still checked separately from
+	// the room: this one additionally needs pPaletteManager, so an InitManagers pass that ran
+	// before dllmain finished builds the room manager without it.
 	if (roomFunctional)
 	{
-		// Prevent loading palettes.ini custom palette on opponent
+		// An opponent not yet known as a mod user gets an announce now; if they answer after our
+		// palettes went out, OnLateIMPlayer sends them again.
+		g_interfaces.pRoomManager->ReannounceToUnknownOpponents();
+	}
+	if (roomFunctional && ManagerReady(g_interfaces.pOnlinePaletteManager, "pOnlinePaletteManager",
+		g_loggedMissingOnlinePaletteManager))
+	{
+		g_interfaces.pOnlinePaletteManager->OnMatchInit();
+	}
 
-		uint16_t thisPlayerMatchPlayerIndex = g_interfaces.pRoomManager->GetThisPlayerMatchPlayerIndex();
+	// Recording does not need the overlay either; only viewing the history does.
+	RankHistory::OnMatchInit();
 
-		if (paletteManagerReady && thisPlayerMatchPlayerIndex != 0)
-		{
-			g_interfaces.pPaletteManager->RestoreOrigPal(g_interfaces.player1.GetPalHandle());
-		}
+	if (!WindowManager::GetInstance().IsInitialized())
+	{
+		return;
+	}
 
-		if (paletteManagerReady && thisPlayerMatchPlayerIndex != 1)
-		{
-			g_interfaces.pPaletteManager->RestoreOrigPal(g_interfaces.player2.GetPalHandle());
-		}
+	RankedListConnectionFilter::GetInstance().OnMatchStarted();
 
-		// Send our custom palette and load opponent's. Still checked separately from
-		// the room: this one additionally needs pPaletteManager, so an InitManagers
-		// pass that ran before dllmain finished builds the room manager without it.
-		if (ManagerReady(g_interfaces.pOnlinePaletteManager, "pOnlinePaletteManager",
-			g_loggedMissingOnlinePaletteManager))
-		{
-			g_interfaces.pOnlinePaletteManager->OnMatchInit();
-		}
+	GetMusicManager().OnMatchInit();
 
+	if (roomFunctional)
+	{
 		// Activate settled game mode
 		if (ManagerReady(g_interfaces.pOnlineGameModeManager, "pOnlineGameModeManager",
 			g_loggedMissingOnlineGameModeManager))
@@ -227,14 +248,18 @@ void MatchState::OnUpdate()
 	LOG(7, "MatchState::OnUpdate\n");
 
 	NetworkStallDiagnostics::OnUpdate();
+	ResultUpload::Tick();
 
 	if (WindowManager::GetInstance().IsInitialized())
 	{
-		RankedListFilterWindow* const filterWindow = WindowManager::GetInstance().GetWindowContainer()
-			->GetWindow<RankedListFilterWindow>(WindowType_RankedListFilter);
-		if (filterWindow != nullptr)
+		for (const WindowType_ type : { WindowType_RankedListFilter, WindowType_PlayerRoomListFilter })
 		{
-			filterWindow->UpdateAutoVisibility();
+			RankedListFilterWindow* const filterWindow = WindowManager::GetInstance().GetWindowContainer()
+				->GetWindow<RankedListFilterWindow>(type);
+			if (filterWindow != nullptr)
+			{
+				filterWindow->UpdateAutoVisibility();
+			}
 		}
 	}
 
@@ -251,14 +276,22 @@ void MatchState::OnUpdate()
 			g_interfaces.player2
 		);
 	}
+	if (g_interfaces.pRoomManager != nullptr)
+	{
+		g_interfaces.pRoomManager->OnUpdate();   // re-announces to members we have no mod reply from
+	}
 	if (g_interfaces.pOnlinePaletteManager != nullptr)
 	{
 		g_interfaces.pOnlinePaletteManager->OnUpdate();
 	}
-	if (g_interfaces.pReplayRewindManager != nullptr)
+	// Not during a Replay AI build: those replays run at ~60x through chained battles, nobody
+	// rewinds them, and a snapshot every few frames is wasted work on memory the next battle
+	// is about to reuse.
+	if (g_interfaces.pReplayRewindManager != nullptr && !BotBuilder::Busy())
 	{
 		g_interfaces.pReplayRewindManager->OnUpdate();
 	}
+	RankHistory::OnUpdate();
 	g_rep_manager.check_and_load_replay_steam();
 }
 

@@ -6,6 +6,8 @@
 #include "Core/logger.h"
 #include "Game/characters.h"
 #include "Overlay/Logger/ImGuiLogger.h"
+#include "Overlay/Window/HitboxOverlay.h"
+#include "Core/interfaces.h"
 #define MAX(a,b)            (((a) > (b)) ? (a) : (b))
 
 
@@ -117,8 +119,15 @@ int first_det_active(std::vector<FrameActivity>& activity_status) {
 }
 
 
-Attribute parse_dyn_invul(uint32 invul_field, uint32 gp_bitfield) {
-    if ((invul_field & 0x02) == 0) {
+// Mirrors the game's own hit check (FUN_00573E50 / FUN_0057EA70); see
+// docs/Decompilation/Invulnerability.md. Invul is ON if any of the three switches is set:
+//   invul_field & 0x02  setInvincible (script cmd 22007), what most moves use
+//   invul_field & 0x04  script cmd 22009, only Nine's Exceed Accel uses it
+//   invul_timer > 0     script cmd 22008 "invul for N frames"; Nu, Rachel, Hazama, Platinum,
+//                       Valkenhayn, Lambda, Celica, Izayoi, Mu and Tager backdash with ONLY this
+// The attribute bits then say which hits are ignored, exactly as before.
+Attribute parse_dyn_invul(uint32 invul_field, uint32 gp_bitfield, int32_t invul_timer) {
+    if ((invul_field & 0x06) == 0 && invul_timer <= 0) {
         return Attribute::N;
     }
 
@@ -130,17 +139,57 @@ Attribute parse_dyn_invul(uint32 invul_field, uint32 gp_bitfield) {
     if (invul_field & 0x20)     invul = invul | Attribute::F;
     if (invul_field & 0x80000)  invul = invul | Attribute::P;
     if (invul_field & 0x40)     invul = invul | Attribute::T;
+    // Off by default; without it a burst hits straight through any invul.
+    if (invul_field & 0x200)    invul = invul | Attribute::O;
 
 
 
     return invul;
 }
 
+// The entity is one the game currently has in its list (a child pointer can outlive its object).
+static bool InEntityList(const CharData* entity) {
+    if (!entity || !g_gameVals.pEntityList) {
+        return false;
+    }
+    for (int i = 0; i < g_gameVals.entityCount; i++) {
+        if ((const CharData*)g_gameVals.pEntityList[i] == entity) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The player's own attack is live: boxes the engine's hit test would accept (switched on,
+// whether or not they have connected yet). The old test only knew the 0x200/0x400 bits, so boxes
+// a script had switched off another way (op 2003 on Celica's body, 0x80, the attack-enabled bit)
+// were drawn as active frames of a body that cannot hit. Litchi's 5C keeps its boxes on her staff.
+static bool OwnAttackActive(const CharData* player) {
+    if (!HitboxOverlay::IsAttackSwitchedOn(player)) {
+        return false;
+    }
+    if (player->hitboxCount > 0) {
+        return true;
+    }
+    const CharData* linked = HitboxOverlay::GetLinkedBoxProvider(player);
+    return linked && linked->hitboxCount > 0;
+}
+
+// The player's puppet is attacking: Celica's Minerva does most of her normals, Carl's Nirvana,
+// Relius' Ignis... Its boxes are the move's active frames, not the player's.
+static bool PuppetAttackActive(const CharData* player) {
+    const CharData* puppet = player->main_child_entity;
+    if (!puppet || puppet == player || !InEntityList(puppet) || puppet->unknownStatus1 != 1) {
+        return false;
+    }
+    return puppet->hitboxCount > 0 && HitboxOverlay::IsAttackSwitchedOn(puppet);
+}
+
 PlayerFrameState::PlayerFrameState(scrState* state, unsigned int frame,
     CharData* player, BackedUpCharData old_data) {
 
     // set state variables
-    invul = parse_dyn_invul(player->invuln_bitfield, player->guard_point_bitfield);
+    invul = parse_dyn_invul(player->invuln_bitfield, player->guard_point_bitfield, player->invuln_timer);
     is_new = frame == 0;
     
     
@@ -167,8 +216,8 @@ PlayerFrameState::PlayerFrameState(scrState* state, unsigned int frame,
     else {
         kind = FrameKind::Special;
     }
-    if (player->hitboxCount > 0
-        && (player->bitflags_for_curr_state_properties_or_smth & (0x400 | 0x200)) == 0) {
+    const bool ownActive = OwnAttackActive(player);
+    if (ownActive) {
         kind = FrameKind::Active | kind;
     }
     if (player->blockstun > 0) {
@@ -184,7 +233,7 @@ PlayerFrameState::PlayerFrameState(scrState* state, unsigned int frame,
     }
     // NOTE: Startup is only defined in a context with deterministic active frames
     if (fst_det_active > -1
-        && (player->hitboxCount <= 0 || (player->bitflags_for_curr_state_properties_or_smth & (0x400 | 0x200)) == 0)
+        && (player->hitboxCount <= 0 || ownActive)
         && !is_idle_state) {
         
         if (frame < fst_det_active) {
@@ -259,7 +308,57 @@ bool FrameHistory::getPlayerFrameStates(CharData* player1,
     else {
         *res = { PlayerFrameState(p1_State, p1_frames, player1, p1_old_data),
             PlayerFrameState(p2_State, p2_frames, player2, p2_old_data) };
+        applyActiveFrames(player1, player2, res);
         return true;
+    }
+}
+
+// The active frames as the engine has them, and the startup before them. Two things the script
+// alone cannot say:
+// - Moves whose hits come from the player's puppet (Celica's doll normals): the player's own
+//   script has no active frames, so every column was "special" (cyan). The puppet's live boxes are
+//   the active frames, only while the player is in a move of its own (a puppet attacking on its
+//   own while the player stands is not the player's frame data).
+// - Boxes the script has on a sprite that the engine does not let hit yet (Ragna's 5C has one
+//   such frame): not active, so not red, but still startup.
+// So the columns of a move before its first real active frame become startup, backfilled when
+// that frame arrives (only then is it known the move goes active); after it, a puppet move shows
+// recovery, and a scripted one keeps what the script says (recovery, or the gap of a multi-hit).
+void FrameHistory::applyActiveFrames(CharData* player1, CharData* player2, StatePair* res) {
+    CharData* players[2] = { player1, player2 };
+    scrState* scripts[2] = { p1_State, p2_State };
+    const FrameKind kOffenseOrSpecial = FrameKind::Offense | FrameKind::Special;
+    for (int pi = 0; pi < 2; ++pi) {
+        PlayerFrameState& st = (*res)[pi];
+        if (st.is_new) {
+            m_activeSeen[pi] = false;
+        }
+        const bool ownDeterministic = scripts[pi] && first_det_active(scripts[pi]->frame_activity_status) > -1;
+        const bool inMove = (st.kind & kOffenseOrSpecial) != FrameKind::Idle;
+        const bool stunned = (st.kind & FrameKind::Defense) != FrameKind::Idle;
+        const bool ownActive = OwnAttackActive(players[pi]);
+        const bool puppetActive = !ownActive && inMove && !stunned && PuppetAttackActive(players[pi]);
+        if (ownActive || puppetActive) {
+            if (!m_activeSeen[pi] && !st.is_new) {
+                for (auto it = queue.rbegin(); it != queue.rend(); ++it) {
+                    PlayerFrameState& past = (*it)[pi];
+                    if ((past.kind & kOffenseOrSpecial) != FrameKind::Idle
+                        && (past.kind & (FrameKind::Active | FrameKind::Defense)) == FrameKind::Idle) {
+                        past.kind = (past.kind & FrameKind::Misc & FrameKind::NotSpecial) | FrameKind::Startup;
+                    }
+                    if (past.is_new) {
+                        break;
+                    }
+                }
+            }
+            m_activeSeen[pi] = true;
+            if (puppetActive) {
+                st.kind = (st.kind & FrameKind::Misc & FrameKind::NotSpecial) | FrameKind::Active;
+            }
+        }
+        else if (m_activeSeen[pi] && inMove && !stunned && !ownDeterministic) {
+            st.kind = (st.kind & FrameKind::Misc & FrameKind::NotSpecial) | FrameKind::Recovery;
+        }
     }
 }
 
@@ -291,12 +390,13 @@ std::string attributeToString(Attribute attr) {
     if (bool(attr & Attribute::F))  append("Foot");
     if (bool(attr & Attribute::T))  append("Throw");
     if (bool(attr & Attribute::P))  append("Projectile");
+    if (bool(attr & Attribute::O))  append("Burst");
     return res;
 }
 
 /// update the history queue with the new player states. Only call after the
 /// game time has moved and by NO MORE than 1 frame
-void FrameHistory::updateHistory(bool resetting, bool countEmptyFrames, int maxHistoryFrames) {
+void FrameHistory::updateHistory(bool stopWhenIdle, int idleFramesToStop, bool showIdleFrames, int maxHistoryFrames) {
     CharData* p1 = g_interfaces.player1.GetData();
     CharData* p2 = g_interfaces.player2.GetData();
 
@@ -421,27 +521,47 @@ void FrameHistory::updateHistory(bool resetting, bool countEmptyFrames, int maxH
                  && (states[1].kind == FrameKind::Idle && states[1].invul == Attribute::N)
                  && !states[0].HasTriggerMarks() && !states[1].HasTriggerMarks();
 
+    if (idleFramesToStop < 1) idleFramesToStop = 1;
+    // Switched to continuous while stopped: carry on from the bar as it is.
+    if (!stopWhenIdle) is_old = false;
+
+    auto push = [&]() {
+        while (!queue.empty() && queue.size() >= (size_t)maxHistoryFrames) {
+            queue.pop_front();
+        }
+        queue.push_back(states);
+    };
+
     if (bothIdle) {
-        is_old = true;
-        if (countEmptyFrames) {
-            while (queue.size() >= (size_t)maxHistoryFrames) {
-                queue.pop_front();
+        // Once stopped, further idle frames change nothing until something happens.
+        if (!is_old) {
+            ++m_idleRun;
+            if (showIdleFrames) {
+                push();
+                ++m_idleShown;
             }
-            queue.push_back(states);
+            if (stopWhenIdle && m_idleRun >= idleFramesToStop) {
+                // Stop. The idle run that did it is not part of the sequence: drop the columns
+                // it got, so the stopped bar ends on its last non-idle frame. With the default
+                // of 1 this is exactly the old "reset after an idle frame" behaviour.
+                while (m_idleShown > 0 && !queue.empty()) {
+                    queue.pop_back();
+                    --m_idleShown;
+                }
+                is_old = true;
+            }
         }
     }
     else {
-        // if something is happening, push the info. But not before clearing out
-        if (is_old && resetting) {
+        // Something is happening: a stopped bar starts over, otherwise it carries on (an idle
+        // gap shorter than the limit stays in, as blank columns when they are shown).
+        if (is_old) {
             queue.clear();
         }
-
-        while (queue.size() >= (size_t)maxHistoryFrames) {
-            queue.pop_front();
-        }
-
-        queue.push_back(states);
+        push();
         is_old = false;
+        m_idleRun = 0;
+        m_idleShown = 0;
     }
     // after doing updates, store this information for later.
     backupChars();
@@ -486,7 +606,7 @@ void FrameHistory::loadCharData() {
 
     const bool isMirrorMatch = p1_charIndex == p2_charIndex;
 
-    std::vector<scrState*> states_p1 = parse_scr(bbcf_base_adress, 1);
+    std::vector<scrState*> states_p1 = parse_scr_guarded(bbcf_base_adress, 1);
 
     // In a mirror both players run the same script, so player 1's slot is parsed a second time
     // rather than reading player 2's. The two passes are kept separate on purpose: each player's
@@ -497,7 +617,7 @@ void FrameHistory::loadCharData() {
             getCharacterNameByIndexA(p1_charIndex).c_str());
     }
 
-    std::vector<scrState*> states_p2 = parse_scr(bbcf_base_adress, isMirrorMatch ? 1 : 2);
+    std::vector<scrState*> states_p2 = parse_scr_guarded(bbcf_base_adress, isMirrorMatch ? 1 : 2);
 
     // Take ownership as well as mapping them. A duplicate state name overwrites the map entry but
     // both objects stay owned exactly once, so nothing is freed twice.
@@ -515,7 +635,12 @@ void FrameHistory::loadCharData() {
         p1_StateMap.size(), p2_StateMap.size());
 }
 
-void FrameHistory::clear() { queue.clear(); }
+void FrameHistory::clear() {
+    queue.clear();
+    is_old = false;
+    m_idleRun = 0;
+    m_idleShown = 0;
+}
 
 FrameHistory::FrameHistory() {
     queue = std::deque<StatePair>();

@@ -81,6 +81,10 @@ public:
 	int FindCustomPalIndex(CharIndex charIndex, const char* palNameToFind);
 	bool PaletteArchiveDownloaded();
 	bool SwitchPalette(CharIndex charIndex, CharPaletteHandle& palHandle, int newCustomPalIndex);
+	// Shows another of the game's own colours (0..23) on a player in the match: that colour's
+	// palette, which every match has loaded, written over the picked one. A ghost bot wears its
+	// chosen colour this way whatever was picked for it. False when the storage is not ready.
+	bool ApplyNativeColour(CharPaletteHandle& palHandle, int colour);
 	void ReplacePaletteFile(const char* newPalData, PaletteFile palFile, CharPaletteHandle& palHandle);
 	void RestoreOrigPal(CharPaletteHandle& palHandle);
 	const char* GetCurPalFileAddr(PaletteFile palFile, CharPaletteHandle& palHandle);
@@ -113,12 +117,15 @@ public:
 	// could not be resolved, in which case the caller falls back to clearing the link.
 	bool SyncOwnedCustomPaletteSlots(Player& player);
 
-	// Call it ONCE upon match start
-	void OnMatchInit(Player& playerOne, Player& playerTwo);
+	// Call it ONCE upon match start (GetMatchVariables: once per battle load). applyIni says which
+	// sides get their palettes.ini palette: both offline, only our own side online (the opponent's
+	// palette comes from them), none for a spectator. A side whose storage is not usable yet is
+	// retried every frame from OnUpdate for the rest of the battle.
+	void OnMatchInit(Player& playerOne, Player& playerTwo, bool applyIniP1, bool applyIniP2);
 
 	void OnMatchRematch(Player& playerOne, Player& playerTwo);
-	// Call it when the game enters character select. Undoes UpdatePalette()'s color-index toggle
-	// while the player still cannot have picked a new color -- see the definition before moving.
+	// Call it when the game enters character select. Only undoes the PaletteLegacyIndexToggle
+	// colour flip; a no-op otherwise.
 	void OnCharacterSelect(CharPaletteHandle& playerOne, CharPaletteHandle& playerTwo);
 	void OnMatchEnd(CharPaletteHandle& playerOne, CharPaletteHandle& playerTwo);
 
@@ -173,9 +180,25 @@ private:
 	void RestoreNativePalIndexOnMatchExit(CharPaletteHandle& P1, CharPaletteHandle& P2);
 	bool m_wasInMatch = false;
 
+	// Per side: OnMatchInit could not initialise the handle yet, retry from OnUpdate.
+	struct PendingMatchInit
+	{
+		bool pending = false;
+		bool applyIni = false;
+		Player* player = nullptr;
+	};
+	PendingMatchInit m_pendingInit[2];
+	bool TryInitPlayer(Player& player, bool applyIni, int side);
+	void RetryPendingMatchInit();
+
+	// FixOnlineMirrorColour: the byte value currently patched into the game's mirror wrap (-1 = not
+	// patched yet this session).
+	int m_mirrorWrapApplied = -1;
+	void ApplyMirrorColourFix();
+
 	void CreatePaletteFolders();
 	void InitCustomPaletteVector();
 	void InitPaletteSlotsVector();
 	void InitOnlinePalsIndexVector();
-	void ApplyDefaultCustomPalette(CharIndex charIndex, CharPaletteHandle& charPalHandle);
+	void ApplyDefaultCustomPalette(CharIndex charIndex, CharPaletteHandle& charPalHandle, int side);
 };

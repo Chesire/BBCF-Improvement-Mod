@@ -143,7 +143,7 @@ void ComboListWindow::LoadMoveList()
 	std::vector<RegisteredMove> registered;
 	m_specialStates.clear();
 
-	std::vector<scrState*> states = parse_scr(GetBbcfBaseAdress(), m_watchedSide + 1);
+	std::vector<scrState*> states = parse_scr_guarded(GetBbcfBaseAdress(), m_watchedSide + 1);
 	for (scrState* state : states)
 	{
 		names.push_back(state->name);

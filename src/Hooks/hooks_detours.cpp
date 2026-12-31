@@ -1,19 +1,29 @@
 #include "hooks_detours.h"
+#include "Game/ReplayAi/BotFarm.h"
+#include "Game/ReplayAi/BotBuilder.h"
 
 #include "HookManager.h"
 
 #include "Core/interfaces.h"
 #include "Core/crashdump.h"
+#include "Core/ExitDiagnostics.h"
+#include "Core/GameFocus.h"
 #include "Core/logger.h"
+#include "Core/utils.h"
 #include "D3D9EXWrapper/ID3D9Wrapper_Sprite.h"
 #include "D3D9EXWrapper/ID3DXWrapper_Effect.h"
 #include "D3D9EXWrapper/ID3D9EXWrapper.h"
+#include "D3D9EXWrapper/ID3D9EXWrapper_Device.h"
 #include "Game/FrameStallDiagnostics.h"
 #include "Hooks/hooks_bbcf.h"
+#include "Network/LobbyFixes.h"
+#include "Network/LobbyTrace.h"
 #include "Network/RankedListConnectionFilter.h"
 #include "SteamApiWrapper/steamApiWrappers.h"
 
 #include <detours.h>
+#include <atomic>
+#include <ctime>
 #include <intrin.h>
 #include <sstream>
 #include <tlhelp32.h>
@@ -32,6 +42,7 @@ typedef HRESULT(WINAPI* D3DXCreateSprite_t)(LPDIRECT3DDEVICE9 pDevice, LPD3DXSPR
 typedef SteamAPICall_t(__fastcall* RequestLobbyList_t)(ISteamMatchmaking*);
 typedef bool (WINAPI* SteamAPI_Init_t)();
 typedef void (__cdecl* SteamAPI_RunCallbacks_t)();
+typedef void (__cdecl* SteamAPI_WriteMiniDump_t)(uint32 exceptionCode, void* exceptionInfo, uint32 buildId);
 typedef void (__cdecl* SteamAPI_RegisterCallResult_t)(class CCallbackBase* pCallback, SteamAPICall_t hAPICall);
 typedef void (__cdecl* SteamAPI_UnregisterCallResult_t)(class CCallbackBase* pCallback, SteamAPICall_t hAPICall);
 typedef HWND(__stdcall* CreateWindowExW_t)(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR lpWindowName,
@@ -55,13 +66,15 @@ Direct3DCreate9_t orig_Direct3DCreate9;
 // that the first run already overwrote with JMPs. One factory per process.
 LONG g_d3d9ExFactoryWrapped = 0;
 
-// Defined below; the import-table fallback needs its address before that point.
+// Defined below; the import-table fallback needs their addresses before that point.
 HRESULT __stdcall hook_Direct3DCreate9Ex(UINT sdkVers, IDirect3D9Ex** pD3DEx);
+HRESULT __stdcall hook_IatDirect3DCreate9Ex(UINT sdkVers, IDirect3D9Ex** pD3DEx);
 D3DXCreateEffect_t orig_D3DXCreateEffect;
 D3DXCreateSprite_t orig_D3DXCreateSprite;
 RequestLobbyList_t orig_RequestLobbyList;
 SteamAPI_Init_t orig_SteamAPI_Init;
 SteamAPI_RunCallbacks_t orig_SteamAPI_RunCallbacks;
+SteamAPI_WriteMiniDump_t orig_SteamAPI_WriteMiniDump;
 SteamAPI_RegisterCallResult_t orig_SteamAPI_RegisterCallResult;
 SteamAPI_UnregisterCallResult_t orig_SteamAPI_UnregisterCallResult;
 CreateWindowExW_t orig_CreateWindowExW;
@@ -131,6 +144,22 @@ namespace
 			return;
 		}
 		LOG(2, "[HookDiag] %s prologue %s: %s\n", funcName, phase, FormatBytes(bytes, sizeof(bytes)).c_str());
+		// Someone hooked it before us: where their jump goes, and what owns that memory (2026-11-21: a
+		// launch whose Direct3DCreate9Ex was already E9-patched never let the mod see the device, while
+		// launches with d3d9's own bytes there all did; the target was in no module loaded at the time).
+		if (bytes[0] == 0xE9)
+		{
+			const PBYTE target = addr + 5 + *reinterpret_cast<const int32_t*>(bytes + 1);
+			MEMORY_BASIC_INFORMATION mbi = {};
+			char owner[MAX_PATH] = "<no module>";
+			if (VirtualQuery(target, &mbi, sizeof(mbi)) && mbi.AllocationBase)
+				GetModuleFileNameA(static_cast<HMODULE>(mbi.AllocationBase), owner, sizeof(owner));
+			BYTE there[16] = {};
+			const bool readable = ReadPrologue(target, there, sizeof(there));
+			LOG(0, "[HookDiag] %s was already hooked (%s): jump to 0x%p, allocation 0x%p (%s, protect 0x%lX, type 0x%lX), bytes there %s\n",
+				funcName, phase, target, mbi.AllocationBase, owner, mbi.Protect, mbi.Type,
+				readable ? FormatBytes(there, sizeof(there)).c_str() : "<unreadable>");
+		}
 	}
 
 	// A stock d3d9.dll reports CompanyName "Microsoft Corporation". A wrapper
@@ -739,7 +768,7 @@ namespace
 			return false;
 		}
 
-		if (current == reinterpret_cast<void*>(&hook_Direct3DCreate9Ex))
+		if (current == reinterpret_cast<void*>(&hook_IatDirect3DCreate9Ex))
 		{
 			LOG(0, "[HookDiag][IAT] Slot already points at our hook\n");
 			g_iatHookInstalled = true;
@@ -755,7 +784,7 @@ namespace
 		}
 
 		g_iatDisplacedDirect3DCreate9Ex = reinterpret_cast<Direct3DCreate9Ex_t>(current);
-		*slot = reinterpret_cast<void*>(&hook_Direct3DCreate9Ex);
+		*slot = reinterpret_cast<void*>(&hook_IatDirect3DCreate9Ex);
 
 		DWORD ignored = 0;
 		VirtualProtect(slot, sizeof(void*), oldProtect, &ignored);
@@ -820,8 +849,11 @@ namespace
 			FormatBytes(current, sizeof(current)).c_str());
 		LogJumpTarget(watch.target, watch.name, "evicted");
 
-		// enum: 0 = Off, 1 = Automatic, 2 = Always (settings.def D3D9IatFallbackHook)
-		if (watch.isDirect3DCreate9Ex && Settings::settingsIni.d3d9IatFallbackHook != 0)
+		// enum: 0 = Off, 1 = Automatic, 2 = Always (settings.def D3D9IatFallbackHook).
+		// The detours go in before settings.ini is read, so until it has been the setting
+		// reads 0; treat that as the default, Automatic.
+		const int iatMode = Settings::settingsFileLoaded ? Settings::settingsIni.d3d9IatFallbackHook : 1;
+		if (watch.isDirect3DCreate9Ex && iatMode != 0)
 		{
 			InstallD3DIatHook("export detour evicted");
 		}
@@ -833,8 +865,460 @@ namespace
 
 	void CheckD3DWatchdogs()
 	{
+		// Two callers now (the early eviction watch and the device watchdog) and their
+		// lifetimes can overlap; each check rewrites watch.expected.
+		static SRWLOCK lock = SRWLOCK_INIT;
+		AcquireSRWLockExclusive(&lock);
 		CheckWatchdog(g_watchedD3DCreate9Ex);
 		CheckWatchdog(g_watchedD3DCreate9);
+		ReleaseSRWLockExclusive(&lock);
+	}
+
+	// Catches an eviction while it can still be acted on.
+	//
+	// The device watchdog below only starts when the game window appears and ticks every
+	// 500 ms, so it notices an eviction after the game has already created its device -
+	// too late for the import-table fallback to matter. That is exactly how the Optimus
+	// fix regressed (Dizarine, 8.8): b079319 moved our factory detour ahead of
+	// nvd3d9wrap's, the "already foreign-owned at startup" check stopped seeing it,
+	// nvd3d9wrap evicted us 86 ms later, the game window came up at +690 ms, and the
+	// watchdog installed the fallback at +1200 ms, after the game had called
+	// Direct3DCreate9Ex through Optimus instead of us. No device wrapper, no overlay.
+	//
+	// So from the moment the detour lands, poll fast until either the device exists (we
+	// were called; nothing left to protect) or the fallback is in. A 5-byte compare every
+	// few ms for a few seconds; it exits on its own and never runs on a machine where the
+	// fallback was installed up front.
+	DWORD WINAPI EarlyEvictionWatchThread(LPVOID);
+	std::atomic<bool> g_earlyEvictionWatchStarted{ false };
+
+	void StartEarlyEvictionWatch()
+	{
+		if (g_earlyEvictionWatchStarted.exchange(true))
+			return;
+		const HANDLE watcher = CreateThread(nullptr, 0, EarlyEvictionWatchThread, nullptr, 0, nullptr);
+		if (watcher != nullptr)
+			CloseHandle(watcher);
+		else
+			g_earlyEvictionWatchStarted.store(false);
+	}
+
+	DWORD WINAPI EarlyEvictionWatchThread(LPVOID)
+	{
+		const ULONGLONG start = GetTickCount64();
+		for (;;)
+		{
+			const ULONGLONG elapsed = GetTickCount64() - start;
+			CheckD3DWatchdogs();
+
+			if (g_iatHookInstalled || g_interfaces.pD3D9ExWrapper != nullptr || elapsed > 20000)
+			{
+				LOG(2, "[HookDiag] Early eviction watch done after %llu ms (fallback=%d, device=%d)\n",
+					elapsed, g_iatHookInstalled ? 1 : 0, g_interfaces.pD3D9ExWrapper != nullptr ? 1 : 0);
+				return 0;
+			}
+
+			Sleep(elapsed < 3000 ? 2 : 10);
+		}
+	}
+
+	// NVIDIA Optimus: nvinit.dll is the AppInit injector for CoProcManager, and
+	// nvd3d9wrap.dll is the module that re-patches the d3d9 factory exports shortly after
+	// process start. Either being loaded means the export detour is going to be evicted,
+	// whatever its prologue happens to look like at the moment we hook it.
+	// Test knob, BBCF_IM_SIMULATE_OPTIMUS (unset = off): reproduces Optimus on a machine
+	// without it. 90 ms after our detour lands, the Direct3DCreate9Ex export is re-patched
+	// to a stand-in for nvd3d9wrap that calls d3d9 without going back through our detour,
+	// which is what the real one did on Bishamon's laptop (8.8 log: device created, our
+	// hook never reached). 1 = rely on the eviction watch; 2 = also report the injector as
+	// loaded, so the fallback goes in up front.
+	int SimulatedOptimusMode()
+	{
+		static const int s_mode = []
+		{
+			wchar_t value[8] = {};
+			return GetEnvironmentVariableW(L"BBCF_IM_SIMULATE_OPTIMUS", value, 8) ? _wtoi(value) : 0;
+		}();
+		return s_mode;
+	}
+
+	bool OptimusInjectorLoaded()
+	{
+		if (SimulatedOptimusMode() == 2)
+			return true;
+		return GetModuleHandleA("nvd3d9wrap.dll") != nullptr || GetModuleHandleA("nvinit.dll") != nullptr;
+	}
+
+	HRESULT __stdcall SimulatedOptimusDirect3DCreate9Ex(UINT sdkVers, IDirect3D9Ex** pD3DEx)
+	{
+		LOG(0, "[HookDiag][SimOptimus] Stand-in nvd3d9wrap Direct3DCreate9Ex called\n");
+		return orig_Direct3DCreate9Ex(sdkVers, pD3DEx);
+	}
+
+	DWORD WINAPI SimulatedOptimusThread(LPVOID target)
+	{
+		Sleep(90);
+		BYTE* const site = static_cast<BYTE*>(target);
+		DWORD oldProtect = 0;
+		if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldProtect))
+			return 0;
+		const intptr_t rel = reinterpret_cast<intptr_t>(&SimulatedOptimusDirect3DCreate9Ex) - reinterpret_cast<intptr_t>(site + 5);
+		site[0] = 0xE9;
+		memcpy(site + 1, &rel, 4);
+		DWORD ignored = 0;
+		VirtualProtect(site, 5, oldProtect, &ignored);
+		FlushInstructionCache(GetCurrentProcess(), site, 5);
+		LOG(0, "[HookDiag][SimOptimus] Export re-patched past our detour (mode=%d)\n", SimulatedOptimusMode());
+		return 0;
+	}
+
+	void StartSimulatedOptimus(PBYTE pDirect3DCreate9Ex)
+	{
+		if (SimulatedOptimusMode() == 0 || !pDirect3DCreate9Ex || !orig_Direct3DCreate9Ex)
+			return;
+		const HANDLE thread = CreateThread(nullptr, 0, SimulatedOptimusThread, pDirect3DCreate9Ex, 0, nullptr);
+		if (thread != nullptr)
+			CloseHandle(thread);
+	}
+
+	// ---- Late attach (2026-11-21) -------------------------------------------------------------------
+	// Some launches never let the mod wrap the game's device: another hooker (Steam's overlay, in the
+	// cases seen) had patched Direct3DCreate9Ex before us, the game's device came from a path that
+	// reaches neither our export detour nor the import entry, and the game ran with no overlay, no
+	// automation and none of the per-frame systems (intro / title screen as far as anything could tell).
+	// Hooking order cannot be guaranteed, so the device is also caught by its function table: d3d9's
+	// device class has one vtable for every device of the class, so a throwaway device made here (through
+	// the chain below our hooks, never wrapped) gives its address. EndScene, Present, PresentEx, Reset and
+	// ResetEx are patched there. A call on a device the mod already wraps goes straight on (the wrapper's
+	// own calls reach these slots too, so a thread-local guard lets them through); the first call on an
+	// Ex device the mod never wrapped adopts it: a Direct3DDevice9ExWrapper is built around it, which
+	// places every game hook as at a normal start, and that wrapper's code runs for this and every later
+	// call. The intro movie's device (quartz.dll, a non-Ex factory) is never adopted: it is not an Ex device.
+	// Every adoption is logged and written to BBCF_IM\Incidents, so it never goes unnoticed again.
+	namespace LateAttach
+	{
+		using EndSceneFn = HRESULT(__stdcall*)(IDirect3DDevice9Ex*);
+		using PresentFn = HRESULT(__stdcall*)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*);
+		using PresentExFn = HRESULT(__stdcall*)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
+		using ResetFn = HRESULT(__stdcall*)(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*);
+		using ResetExFn = HRESULT(__stdcall*)(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*);
+		constexpr int kReset = 16, kPresent = 17, kEndScene = 42, kPresentEx = 121, kResetEx = 132;
+
+		// The probe devices give the addresses of d3d9's implementations of each method (their vtables are
+		// per-device copies on this machine: the Steam overlay copies a device's table to hook it, so no table
+		// address identifies the game's device; the function bodies they point to are shared by every device).
+		// Each distinct body is detoured once, with its own trampoline (kMaxBodies per method).
+		constexpr int kMaxBodies = 4;
+		struct Bodies
+		{
+			void* target[kMaxBodies] = {};
+			void* tramp[kMaxBodies] = {};
+			int count = 0;
+		};
+		Bodies g_endScene, g_present, g_presentEx, g_reset, g_resetEx;
+		void** g_vtable = nullptr;   // the adopted device's
+		std::atomic<bool> g_installing{ false };
+		std::string g_pendingLog;   // written after the main thread is resumed
+
+		Direct3DDevice9ExWrapper* g_wrapper = nullptr;   // the adopted device's wrapper
+		IDirect3DDevice9Ex* g_device = nullptr;          // the adopted device
+		std::atomic<bool> g_installed{ false };
+		thread_local bool t_inside = false;               // the wrapper's own call: straight to d3d9
+
+		void WriteIncident(IDirect3DDevice9Ex* dev);
+		Direct3DDevice9ExWrapper* For(IDirect3DDevice9Ex* dev);
+
+		template <int K> HRESULT __stdcall EndSceneHook(IDirect3DDevice9Ex* dev)
+		{
+			Direct3DDevice9ExWrapper* w = For(dev);
+			if (!w)
+				return reinterpret_cast<EndSceneFn>(g_endScene.tramp[K])(dev);
+			t_inside = true;
+			const HRESULT hr = w->EndScene();
+			t_inside = false;
+			return hr;
+		}
+		template <int K> HRESULT __stdcall PresentHook(IDirect3DDevice9Ex* dev, const RECT* a, const RECT* b, HWND c, const RGNDATA* d)
+		{
+			Direct3DDevice9ExWrapper* w = For(dev);
+			if (!w)
+				return reinterpret_cast<PresentFn>(g_present.tramp[K])(dev, a, b, c, d);
+			t_inside = true;
+			const HRESULT hr = w->Present(a, b, c, d);
+			t_inside = false;
+			return hr;
+		}
+		template <int K> HRESULT __stdcall PresentExHook(IDirect3DDevice9Ex* dev, const RECT* a, const RECT* b, HWND c, const RGNDATA* d, DWORD e)
+		{
+			Direct3DDevice9ExWrapper* w = For(dev);
+			if (!w)
+				return reinterpret_cast<PresentExFn>(g_presentEx.tramp[K])(dev, a, b, c, d, e);
+			t_inside = true;
+			const HRESULT hr = w->PresentEx(a, b, c, d, e);
+			t_inside = false;
+			return hr;
+		}
+		template <int K> HRESULT __stdcall ResetHook(IDirect3DDevice9Ex* dev, D3DPRESENT_PARAMETERS* p)
+		{
+			Direct3DDevice9ExWrapper* w = t_inside || !g_wrapper || dev != g_device ? nullptr : g_wrapper;   // never adopt on a Reset
+			if (!w)
+				return reinterpret_cast<ResetFn>(g_reset.tramp[K])(dev, p);
+			t_inside = true;
+			const HRESULT hr = w->Reset(p);
+			t_inside = false;
+			return hr;
+		}
+		template <int K> HRESULT __stdcall ResetExHook(IDirect3DDevice9Ex* dev, D3DPRESENT_PARAMETERS* p, D3DDISPLAYMODEEX* m)
+		{
+			Direct3DDevice9ExWrapper* w = t_inside || !g_wrapper || dev != g_device ? nullptr : g_wrapper;
+			if (!w)
+				return reinterpret_cast<ResetExFn>(g_resetEx.tramp[K])(dev, p, m);
+			t_inside = true;
+			const HRESULT hr = w->ResetEx(p, m);
+			t_inside = false;
+			return hr;
+		}
+
+		// Detours one body (once) with the K-th hook of its method.
+		void HookBody(Bodies& b, void* target, void* const hooks[kMaxBodies], const char* name)
+		{
+			for (int i = 0; i < b.count; ++i)
+				if (b.target[i] == target)
+					return;
+			if (b.count >= kMaxBodies || !target)
+				return;
+			const int k = b.count;
+			void* tramp = DetourFunction(static_cast<PBYTE>(target), static_cast<PBYTE>(hooks[k]));
+			char line[160];
+			if (!tramp)
+			{
+				sprintf_s(line, "[HookDiag][LateAttach] %s at %p could not be detoured\n", name, target);
+				g_pendingLog += line;
+				return;
+			}
+			b.target[k] = target;
+			b.tramp[k] = tramp;
+			b.count = k + 1;
+			sprintf_s(line, "[HookDiag][LateAttach] %s body %p detoured (#%d)\n", name, target, k);
+			g_pendingLog += line;
+		}
+
+		// DetourFunction allocates (operator new), so the main thread must not be suspended while it holds
+		// the heap's lock: 2026-12-16 a test copy froze at boot for good that way, main suspended inside
+		// malloc (PaletteFolderLoader_ReadSlots) and this thread waiting on the same lock in DetourFunction.
+		// A helper thread allocates once with main suspended: if that returns, main holds no heap lock (and
+		// cannot take one while suspended); if not, main is resumed and its allocation lets the helper finish.
+		HANDLE g_probeGo = nullptr;
+		HANDLE g_probeDone = nullptr;
+		DWORD WINAPI HeapProbeThread(void*)
+		{
+			for (;;)
+			{
+				WaitForSingleObject(g_probeGo, INFINITE);
+				void* volatile p = malloc(32);
+				free(p);
+				SetEvent(g_probeDone);
+			}
+		}
+		bool StartHeapProbe()
+		{
+			if (g_probeGo) return true;
+			g_probeGo = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+			g_probeDone = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+			if (!g_probeGo || !g_probeDone) return false;
+			HANDLE t = CreateThread(nullptr, 64 * 1024, HeapProbeThread, nullptr, 0, nullptr);
+			if (!t) return false;
+			CloseHandle(t);
+			return true;
+		}
+		// Called with the main thread suspended. False = the heap is held: resume main, then call
+		// HeapProbeFinish before probing again.
+		bool HeapIsFree()
+		{
+			SetEvent(g_probeGo);
+			return WaitForSingleObject(g_probeDone, 50) == WAIT_OBJECT_0;
+		}
+		void HeapProbeFinish() { WaitForSingleObject(g_probeDone, 5000); }
+
+		// The game's main thread suspended where it cannot be in the first bytes of any of these functions
+		// (a detour rewrites them; this Detours version has no transactions to do it safely itself).
+		// Nothing may log or take a lock while it is suspended: it could be holding that lock.
+		HANDLE SuspendMainOutside(void* const* targets, int n)
+		{
+			const DWORD id = ExitDiagnostics::MainThreadId();
+			if (!id || id == GetCurrentThreadId())
+				return nullptr;
+			if (!StartHeapProbe())
+				return nullptr;
+			HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, id);
+			if (!th)
+				return nullptr;
+			for (int attempt = 0; attempt < 200; ++attempt)
+			{
+				if (SuspendThread(th) == (DWORD)-1)
+					break;
+				CONTEXT ctx = {};
+				ctx.ContextFlags = CONTEXT_CONTROL;
+				bool inside = false;
+				if (GetThreadContext(th, &ctx))
+					for (int i = 0; i < n; ++i)
+						inside = inside || (targets[i] && ctx.Eip >= (DWORD)(uintptr_t)targets[i] && ctx.Eip < (DWORD)(uintptr_t)targets[i] + 16);
+				if (!inside)
+				{
+					if (HeapIsFree())
+						return th;
+					ResumeThread(th);   // it holds the heap lock: let it finish that allocation
+					HeapProbeFinish();
+					Sleep(1);
+					continue;
+				}
+				ResumeThread(th);
+				Sleep(1);
+			}
+			CloseHandle(th);
+			return nullptr;
+		}
+
+		void WriteIncident(IDirect3DDevice9Ex* dev)
+		{
+			CreateDirectoryW(L"BBCF_IM\\Incidents", nullptr);
+			SYSTEMTIME t;
+			GetLocalTime(&t);
+			wchar_t path[MAX_PATH];
+			swprintf_s(path, L"BBCF_IM\\Incidents\\late_device_%04d%02d%02d_%02d%02d%02d.txt", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+			FILE* f = nullptr;
+			if (_wfopen_s(&f, path, L"w") == 0 && f)
+			{
+				fprintf(f, "The game's D3D device reached the mod only through d3d9's own functions (late attach).\n"
+					"Device %p, vtable %p. Recent log (the [HookDiag] lines name what hooked Direct3DCreate9Ex first):\n\n%s\n",
+					dev, g_vtable, GetRecentLogs().c_str());
+				fclose(f);
+			}
+		}
+
+		// The wrapper for this device, or nullptr when the call is not ours to take.
+		Direct3DDevice9ExWrapper* For(IDirect3DDevice9Ex* dev)
+		{
+			if (t_inside || g_installing.load())
+				return nullptr;
+			if (g_wrapper)
+				return dev == g_device ? g_wrapper : nullptr;
+			if (g_interfaces.pD3D9ExWrapper != nullptr)
+				return nullptr;   // the normal path wrapped the game's device: these hooks stay out of the way
+			// only the game's own kind of device: an Ex device (the intro movie's is not)
+			IDirect3DDevice9Ex* ex = nullptr;
+			if (FAILED(dev->QueryInterface(__uuidof(IDirect3DDevice9Ex), reinterpret_cast<void**>(&ex))) || !ex)
+				return nullptr;
+			ex->Release();
+			IDirect3D9* factory = nullptr;
+			IDirect3D9Ex* factoryEx = nullptr;
+			if (SUCCEEDED(dev->GetDirect3D(&factory)) && factory)
+			{
+				factory->QueryInterface(__uuidof(IDirect3D9Ex), reinterpret_cast<void**>(&factoryEx));
+				factory->Release();
+			}
+			D3DDEVICE_CREATION_PARAMETERS cp = {};
+			dev->GetCreationParameters(&cp);
+			LOG(0, "[HookDiag][LateAttach] the game's device %p reached us only through d3d9's functions: adopting it "
+				"(focus window %p; settings that apply at device creation wait for the next Reset)\n", dev, cp.hFocusWindow);
+			if (cp.hFocusWindow)
+				AdoptGameWindow(cp.hFocusWindow, true, "late attach");
+			IDirect3DDevice9Ex* handle = dev;
+			g_device = dev;
+			g_vtable = *reinterpret_cast<void***>(dev);
+			t_inside = true;   // the wrapper's construction (hook placement) may touch the device
+			g_wrapper = new Direct3DDevice9ExWrapper(&handle, nullptr, factoryEx);   // places the game hooks, sets g_interfaces
+			t_inside = false;
+			WriteIncident(dev);
+			return g_wrapper;
+		}
+
+		LRESULT CALLBACK DummyProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
+
+		// Called once, from the device watchdog thread, when no wrapped device has appeared a few
+		// seconds after the game window (see D3DDeviceWatchdogThread).
+		void Install()
+		{
+			if (g_installed.exchange(true))
+				return;
+			if (BotFarm::IsWorker())
+				return;   // hidden copies make only null devices, through our own wrapper (real ones froze the driver there)
+			if (!orig_Direct3DCreate9Ex)
+			{
+				LOG(0, "[HookDiag][LateAttach] not installed: no Direct3DCreate9Ex chain to make the probe device with\n");
+				return;
+			}
+			WNDCLASSW wc = {};
+			wc.lpfnWndProc = DummyProc;
+			wc.hInstance = GetModuleHandleW(nullptr);
+			wc.lpszClassName = L"BBCF_IM_LateAttachProbe";
+			RegisterClassW(&wc);
+			HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPED, 0, 0, 16, 16, nullptr, nullptr, wc.hInstance, nullptr);
+			IDirect3D9Ex* d3d = nullptr;
+			// the chain below our detour: whatever hooked the export before us runs, our wrapping does not
+			HRESULT hr = hwnd ? orig_Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d) : E_FAIL;
+			const DWORD kFlags[] = { D3DCREATE_HARDWARE_VERTEXPROCESSING, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+				D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED, D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED,
+				D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_PUREDEVICE };
+			for (DWORD flags : kFlags)
+			{
+				if (FAILED(hr) || !d3d)
+					break;
+				D3DPRESENT_PARAMETERS pp = {};
+				pp.Windowed = TRUE;
+				pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+				pp.BackBufferFormat = D3DFMT_UNKNOWN;
+				pp.BackBufferWidth = 16;
+				pp.BackBufferHeight = 16;
+				pp.hDeviceWindow = hwnd;
+				IDirect3DDevice9Ex* dev = nullptr;
+				const HRESULT made = d3d->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, flags, &pp, nullptr, &dev);
+				if (FAILED(made) || !dev)
+				{
+					LOG(1, "[HookDiag][LateAttach] probe device with flags 0x%lX not made (0x%08lX)\n", flags, (unsigned long)made);
+					continue;
+				}
+				void** vt = *reinterpret_cast<void***>(dev);
+				static void* const kEndHooks[kMaxBodies] = { &EndSceneHook<0>, &EndSceneHook<1>, &EndSceneHook<2>, &EndSceneHook<3> };
+				static void* const kPresHooks[kMaxBodies] = { &PresentHook<0>, &PresentHook<1>, &PresentHook<2>, &PresentHook<3> };
+				static void* const kPresExHooks[kMaxBodies] = { &PresentExHook<0>, &PresentExHook<1>, &PresentExHook<2>, &PresentExHook<3> };
+				static void* const kResetHooks[kMaxBodies] = { &ResetHook<0>, &ResetHook<1>, &ResetHook<2>, &ResetHook<3> };
+				static void* const kResetExHooks[kMaxBodies] = { &ResetExHook<0>, &ResetExHook<1>, &ResetExHook<2>, &ResetExHook<3> };
+				LOG(1, "[HookDiag][LateAttach] probe flags 0x%lX: vtable %p, EndScene %p, PresentEx %p\n", flags, vt, vt[kEndScene], vt[kPresentEx]);
+				g_installing = true;   // the probe's own Release must not run through a half-made hook
+				void* const targets[5] = { vt[kEndScene], vt[kPresent], vt[kPresentEx], vt[kReset], vt[kResetEx] };
+				g_pendingLog.reserve(4096);   // no heap allocation while the main thread is suspended (it may hold the heap lock)
+				HANDLE mainThread = SuspendMainOutside(targets, 5);
+				if (mainThread || ExitDiagnostics::MainThreadId() == 0)
+				{
+					HookBody(g_endScene, vt[kEndScene], kEndHooks, "EndScene");
+					HookBody(g_present, vt[kPresent], kPresHooks, "Present");
+					HookBody(g_presentEx, vt[kPresentEx], kPresExHooks, "PresentEx");
+					HookBody(g_reset, vt[kReset], kResetHooks, "Reset");
+					HookBody(g_resetEx, vt[kResetEx], kResetExHooks, "ResetEx");
+				}
+				else
+					g_pendingLog += "[HookDiag][LateAttach] the main thread could not be stopped outside d3d9's functions: not hooked\n";
+				if (mainThread)
+				{
+					ResumeThread(mainThread);
+					CloseHandle(mainThread);
+				}
+				g_installing = false;
+				if (!g_pendingLog.empty())
+				{
+					LOG(0, "%s", g_pendingLog.c_str());
+					g_pendingLog.clear();
+				}
+				dev->Release();
+			}
+			if (g_endScene.count == 0)
+				LOG(0, "[HookDiag][LateAttach] not installed: no probe device could be made (0x%08lX)\n", (unsigned long)hr);
+			if (d3d)
+				d3d->Release();
+			if (hwnd)
+				DestroyWindow(hwnd);
+		}
 	}
 
 	// Captures the failure that has so far left no evidence at all.
@@ -858,8 +1342,17 @@ namespace
 		static const ULONGLONG kDeadlineMs = 20000;   // generous: a cold boot took 31s to init
 		static const ULONGLONG kGiveUpMs = 120000;
 
+		// The late attach's probe devices (up to five, each stopping the main thread) are made only
+		// when the normal path has not wrapped the game's device by then: on almost every boot it
+		// already has (often before the game window is seen), and the probes cost ~300 ms of
+		// device creation while the game loads - more on an integrated GPU.
+		static const ULONGLONG kLateAttachGraceMs = 3000;
+
 		const ULONGLONG start = GetTickCount64();
 		bool reported = false;
+		bool lateAttachAsked = false;
+		if (g_interfaces.pD3D9ExWrapper != nullptr)
+			LOG(1, "[HookDiag][LateAttach] not needed: the game's device is wrapped already (no probe devices made)\n");
 
 		for (;;)
 		{
@@ -868,8 +1361,17 @@ namespace
 			const ULONGLONG elapsed = GetTickCount64() - start;
 			CheckD3DWatchdogs();
 
+			if (g_interfaces.pD3D9ExWrapper == nullptr && !lateAttachAsked && elapsed >= kLateAttachGraceMs)
+			{
+				lateAttachAsked = true;
+				LOG(0, "[HookDiag][LateAttach] no wrapped device %llu ms after the game window appeared: installing the late attach\n", elapsed);
+				LateAttach::Install();
+			}
+
 			if (g_interfaces.pD3D9ExWrapper != nullptr)
 			{
+				if (LateAttach::g_wrapper)
+					LOG(0, "[HookDiag][NoDevice] the device arrived through the late attach after %llu ms\n", elapsed);
 				if (reported)
 				{
 					LOG(0, "[HookDiag][NoDevice] Device wrapper finally appeared after %llu ms - "
@@ -1063,6 +1565,30 @@ static bool HookOptionalDetour(PBYTE addr, const char* funcName)
 	return true;
 }
 
+// While the import-table entry runs the export's chain, the export detour must not wrap: the
+// import entry wraps the chain's final result itself, so our wrapper is always the OUTERMOST
+// object and every hooker on the export (Steam's overlay above all) gets the real d3d9 factory,
+// exactly as without the mod. t_reachedInsideIatCall only records that the chain came through us.
+static thread_local bool t_passThroughInsideIatCall = false;
+
+// Test switch (BBCF_IM\\simulate_nodevice.txt, or BBCF_IM_SIMULATE_NODEVICE=1): both of our D3D factory hooks
+// hand the game what the chain returned without wrapping it, as on the launches where another hooker got
+// there first (2026-11-21); the late attach below must then find the device on its own.
+static bool SimulateMissedDevice()
+{
+	static int on = -1;
+	if (on < 0)
+	{
+		char env[8] = {};
+		on = (GetEnvironmentVariableA("BBCF_IM_SIMULATE_NODEVICE", env, sizeof(env)) && env[0] == '1') ||
+			GetFileAttributesW(L"BBCF_IM\\simulate_nodevice.txt") != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+		if (on)
+			LOG(0, "[HookDiag][LateAttach] SIMULATION: the D3D factory hooks will not wrap the game's device\n");
+	}
+	return on == 1;
+}
+static thread_local bool t_reachedInsideIatCall = false;
+
 HRESULT __stdcall hook_Direct3DCreate9Ex(UINT sdkVers, IDirect3D9Ex** pD3DEx)
 {
 	LOG(1, "Direct3DCreate9EX pD3DEx: 0x%p\n", pD3DEx);
@@ -1082,12 +1608,72 @@ HRESULT __stdcall hook_Direct3DCreate9Ex(UINT sdkVers, IDirect3D9Ex** pD3DEx)
 		LOG(0, "Direct3DCreate9Ex hook called without original function\n");
 		return E_FAIL;
 	}
+	if (t_passThroughInsideIatCall)
+	{
+		// Inside the import entry's call: hand the chain's object back untouched (see above).
+		t_passThroughInsideIatCall = false; // a nested call further down is not the game's
+		t_reachedInsideIatCall = true;
+		return chain(sdkVers, pD3DEx);
+	}
+
 	HRESULT retval = chain(sdkVers, pD3DEx); // real one
 
-	if (SUCCEEDED(retval) && pD3DEx && *pD3DEx)
+	if (SUCCEEDED(retval) && pD3DEx && *pD3DEx && !SimulateMissedDevice())
 	{
 		Direct3D9ExWrapper* ret = new Direct3D9ExWrapper(&*pD3DEx);
 		InterlockedExchange(&g_d3d9ExFactoryWrapped, 1);
+	}
+	return retval;
+}
+
+// What the game's import slot points at once the fallback is in. It calls the export as it
+// is NOW, so every hooker on it runs, exactly as without the mod; only then does it make sure
+// the result is ours.
+//
+// It used to point straight at hook_Direct3DCreate9Ex, whose chain is our Detours trampoline:
+// the export's bytes as they were when we patched. When we patch first (the D3D hooks go in
+// before settings.ini since 937afa6), those are d3d9's own bytes, and anything that hooked the
+// export after us was skipped entirely. Steam's overlay is such a hooker: it never saw the
+// device and Shift+Tab stopped opening it (Kakuy, 2026-10-17).
+//
+// The export usually leads back to us (Steam's hook chains into our detour), but the wrap is
+// always done HERE, on the chain's final result. If the export detour wrapped instead, the
+// hookers above it (Steam) would receive our wrapper and hook OUR device's Present: Steam's
+// IWrapIDirect3D9Ex::CreateDeviceEx inline-patches the vtable functions of whatever device its
+// inner factory returns. Its overlay is then drawn before d3d9's Present, where OBS/Streamlabs
+// game capture grabs the frame, so "Capture third-party overlays" off could not leave it out
+// (Athena, 4 GB mode: there Steam always hooks the export after us, at SteamAPI_Init).
+HRESULT __stdcall hook_IatDirect3DCreate9Ex(UINT sdkVers, IDirect3D9Ex** pD3DEx)
+{
+	const Direct3DCreate9Ex_t live = g_iatDisplacedDirect3DCreate9Ex;
+	if (live == nullptr)
+	{
+		return hook_Direct3DCreate9Ex(sdkVers, pD3DEx);
+	}
+
+	t_passThroughInsideIatCall = true;
+	t_reachedInsideIatCall = false;
+	const HRESULT retval = live(sdkVers, pD3DEx);
+	const bool reachedInside = t_reachedInsideIatCall;
+	t_passThroughInsideIatCall = false;
+	t_reachedInsideIatCall = false;
+
+	if (!SUCCEEDED(retval) || !pD3DEx || !*pD3DEx)
+		LOG(0, "[HookDiag][IAT] Direct3DCreate9Ex through the import returned 0x%08lX (object %p, reached our export hook %d): not wrapped\n",
+			(unsigned long)retval, pD3DEx ? *pD3DEx : nullptr, reachedInside ? 1 : 0);
+	if (SUCCEEDED(retval) && pD3DEx && *pD3DEx && !SimulateMissedDevice())
+	{
+		Direct3D9ExWrapper* ret = new Direct3D9ExWrapper(&*pD3DEx);
+		InterlockedExchange(&g_d3d9ExFactoryWrapped, 1);
+		if (reachedInside)
+		{
+			LOG(1, "[HookDiag][IAT] Direct3DCreate9Ex went through the export's current chain and reached our hook;"
+			       " wrapped at the import, outside every other hooker\n");
+		}
+		else
+		{
+			LOG(0, "[HookDiag][IAT] The export's current chain did not reach our hook; wrapping at the import\n");
+		}
 	}
 	return retval;
 }
@@ -1246,6 +1832,16 @@ HRESULT APIENTRY hook_D3DXCreateEffect(LPDIRECT3DDEVICE9 pDevice, LPCVOID pSrcDa
 		return E_FAIL;
 	}
 	HRESULT hR = orig_D3DXCreateEffect(pDevice, pSrcData, SrcDataLen, pDefines, pInclude, Flags, pPool, ppEffect, ppCompilationErrors);
+	// A failed effect is used anyway: ShaderEffect::Begin (BBCF+0x4972c) reads through the null pointer. Three headless
+	// test boots crashed there on 2026-11-29 (null graphics device) - say so, and in headless mode try again.
+	for (int retry = 0; FAILED(hR) && BotFarm::Headless() && retry < 3; ++retry)
+	{
+		LOG(1, "[D3DX] D3DXCreateEffect failed (0x%08X), headless retry %d\n", (unsigned)hR, retry + 1);
+		Sleep(20);
+		hR = orig_D3DXCreateEffect(pDevice, pSrcData, SrcDataLen, pDefines, pInclude, Flags, pPool, ppEffect, ppCompilationErrors);
+	}
+	if (FAILED(hR))
+		LOG(1, "[D3DX] D3DXCreateEffect failed (0x%08X) - the game will use a null effect\n", (unsigned)hR);
 	if (SUCCEEDED(hR) && ppEffect && *ppEffect)
 	{
 		ID3DXEffectWrapper* ret = new ID3DXEffectWrapper(&ppEffect);
@@ -1518,6 +2114,24 @@ bool WINAPI hook_SteamAPI_Init()
 	return ret;
 }
 
+// BBCF's SE translator (static 0x0044E740, where hooks_bbcf's SetDumpfileCommentString sits)
+// writes a Steam minidump, bbcf_<build>_crash_<time>.mdmp, into the GAME FOLDER for every crash of
+// the main thread. A hidden Ghost Bots worker copy that crashes is restarted by the copy that
+// started it, so a build whose workers keep crashing left one there every few seconds (Toby
+// 2026-12-22: 534 files after an hour of combo routes). Workers only: the mod's own crash handling
+// still runs for them (one bundle per session, see ClaimWorkerCrashBundle), and the game the
+// player started keeps Steam's dump as before.
+void __cdecl hook_SteamAPI_WriteMiniDump(uint32 exceptionCode, void* exceptionInfo, uint32 buildId)
+{
+	if (BotFarm::IsWorker())
+	{
+		LOG(0, "[Crash] Worker copy: Steam's minidump (code 0x%08X) not written to the game folder\n", exceptionCode);
+		return;
+	}
+	if (orig_SteamAPI_WriteMiniDump)
+		orig_SteamAPI_WriteMiniDump(exceptionCode, exceptionInfo, buildId);
+}
+
 void __cdecl hook_SteamAPI_RunCallbacks()
 {
 	if (!orig_SteamAPI_RunCallbacks)
@@ -1530,6 +2144,17 @@ void __cdecl hook_SteamAPI_RunCallbacks()
 	// remainder - which is exactly where report 2's ~119ms stalls ended up.
 	// Steam's own callback dispatch and our added work are timed separately:
 	// the former is not our cost, but it can block, so it needs its own line.
+	// A bot build runs the game's frames uncapped while a battle loads, thousands a second,
+	// and each one pumped Steam: the Steam client spent 1.3 cores on a single building copy
+	// (2026-11-15). During a build Steam is pumped at the game's normal 60 a second.
+	if (BotFarm::IsWorker() || BotBuilder::Busy())
+	{
+		static ULONGLONG lastPump = 0;
+		const ULONGLONG now = GetTickCount64();
+		if (now - lastPump < 16)
+			return;
+		lastPump = now;
+	}
 	{
 		FrameStallDiagnostics::ScopedSection section(FrameStallDiagnostics::Section_SteamNative);
 		orig_SteamAPI_RunCallbacks();
@@ -1545,6 +2170,9 @@ void __cdecl hook_SteamAPI_RunCallbacks()
 	// probe progress and deliver the count-patched result to the game's own
 	// handler once settled. Bounded internally by the probe timeout.
 	RankedListConnectionFilter::GetInstance().OnSteamCallbacksPump();
+
+	LobbyTrace::Tick();
+	LobbyFixes::Tick();
 }
 
 void __cdecl hook_SteamAPI_RegisterCallResult(CCallbackBase* pCallback, SteamAPICall_t hAPICall)
@@ -1559,7 +2187,9 @@ void __cdecl hook_SteamAPI_RegisterCallResult(CCallbackBase* pCallback, SteamAPI
 	// (including the mod's own CCallResults) passes through untouched.
 	CCallbackBase* const actual = RankedListConnectionFilter::GetInstance().SubstituteRegisterCallResult(
 		pCallback, static_cast<uint64_t>(hAPICall));
-	orig_SteamAPI_RegisterCallResult(actual, hAPICall);
+	// The lobby trace wraps whatever is registered for a lobby create/join/list result, so
+	// it sees the outcome first and then passes it on unchanged.
+	orig_SteamAPI_RegisterCallResult(LobbyTrace::WrapRegisterCallResult(actual, static_cast<uint64_t>(hAPICall)), hAPICall);
 }
 
 void __cdecl hook_SteamAPI_UnregisterCallResult(CCallbackBase* pCallback, SteamAPICall_t hAPICall)
@@ -1571,20 +2201,114 @@ void __cdecl hook_SteamAPI_UnregisterCallResult(CCallbackBase* pCallback, SteamA
 
 	CCallbackBase* const actual = RankedListConnectionFilter::GetInstance().SubstituteUnregisterCallResult(
 		pCallback, static_cast<uint64_t>(hAPICall));
-	orig_SteamAPI_UnregisterCallResult(actual, hAPICall);
+	orig_SteamAPI_UnregisterCallResult(LobbyTrace::MapUnregisterCallResult(actual, static_cast<uint64_t>(hAPICall)), hAPICall);
+}
+
+// Automation "nofocus=1" (in an unexpired BBCF_IM\automation.flag): unattended test runs on a PC someone
+// is using. The game's window still opens (it renders and runs as usual) but the focus goes back to the
+// window that had it, for the first 30 s - the game activates itself on creation and again when its
+// device comes up. Steps that need keyboard focus (bbcfctl key presses) take it themselves after that.
+static HWND g_noFocusReturnTo = nullptr;
+static HWND g_noFocusGame = nullptr;
+static bool NoFocusRequested()
+{
+	static int s_cached = -1;
+	if (s_cached >= 0)
+		return s_cached != 0;
+	s_cached = 0;
+	FILE* f = nullptr;
+	if (_wfopen_s(&f, GamePathW(L"BBCF_IM\\automation.flag").c_str(), L"rb") != 0 || !f)
+		return false;
+	char text[128] = {};
+	fread(text, 1, sizeof(text) - 1, f);
+	fclose(f);
+	if (_atoi64(text) > (long long)time(nullptr) && strstr(text, "nofocus=1"))
+	{
+		s_cached = 1;
+		// the user's window: still in front while the process starts (Steam starts the game in the background)
+		HWND fg = GetForegroundWindow();
+		DWORD fgPid = 0;
+		if (fg)
+			GetWindowThreadProcessId(fg, &fgPid);
+		if (fg && fgPid != GetCurrentProcessId())
+			g_noFocusReturnTo = fg;
+	}
+	return s_cached != 0;
+}
+static DWORD WINAPI NoFocusGuardThread(LPVOID)
+{
+	const DWORD pid = GetCurrentProcessId();
+	int returned = 0;
+	for (int i = 0; i < 600; ++i)
+	{
+		HWND fg = GetForegroundWindow();
+		DWORD fgPid = 0;
+		if (fg)
+			GetWindowThreadProcessId(fg, &fgPid);
+		if (fgPid == pid && g_noFocusReturnTo && IsWindow(g_noFocusReturnTo))
+		{
+			if (g_noFocusGame && IsWindow(g_noFocusGame))
+				SetWindowPos(g_noFocusGame, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+			SetForegroundWindow(g_noFocusReturnTo);
+			++returned;
+		}
+		Sleep(50);
+	}
+	LOG(1, "[GameWindow] nofocus: focus handed back %d time(s) during boot\n", returned);
+	return 0;
+}
+
+void NoFocusArm()
+{
+	if (NoFocusRequested())
+		LOG(1, "[GameWindow] nofocus: on, the focus goes back to 0x%p\n", g_noFocusReturnTo);
+}
+
+void NoFocusOnGameWindow(HWND hWnd)
+{
+	if (!hWnd || g_noFocusGame || !NoFocusRequested() || !g_noFocusReturnTo)
+		return;
+	g_noFocusGame = hWnd;
+	LOG(1, "[GameWindow] nofocus: the game window 0x%p hands the focus back to 0x%p\n", hWnd, g_noFocusReturnTo);
+	const HANDLE guard = CreateThread(nullptr, 0, NoFocusGuardThread, nullptr, 0, nullptr);
+	if (guard)
+		CloseHandle(guard);
 }
 
 HWND WINAPI hook_CreateWindowExW(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR lpWindowName,
 	DWORD dwStyle, int X, int Y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam)
 {
 	LOG(7, "CreateWindowExW\n");
+	// BBCF creates its windows on its main thread, which is the thread the lifecycle window
+	// hooks have to be installed from (see ExitDiagnostics::InstallWindowHooks).
+	ExitDiagnostics::InstallWindowHooks();
 	if (!orig_CreateWindowExW)
 	{
 		LOG(2, "CreateWindowExW hook called without original function\n");
 		return nullptr;
 	}
 	static int counter = 1;
+	if (BotFarm::Headless() && hWndParent == nullptr)
+	{
+		// A hidden Replay AI worker: its windows are born off screen, out of the taskbar and
+		// never take the focus (BotFarm::HeadlessTick hides the game's once it exists).
+		dwExStyle = (dwExStyle | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW;
+		dwStyle &= ~WS_VISIBLE;
+		X = -32000;
+		Y = -32000;
+	}
+	const bool noFocusGame = hWndParent == nullptr && dwStyle == 0x00CA0000 && hInstance == GetModuleHandleW(nullptr);
 	HWND hWnd = orig_CreateWindowExW(dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+	if (noFocusGame && hWnd)
+		NoFocusOnGameWindow(hWnd);
+	if (hWnd && hWndParent == nullptr)
+	{
+		// Every top-level window in the process can take the activation from the game's.
+		HMODULE creator = nullptr;
+		GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCWSTR>(_ReturnAddress()), &creator);
+		GameFocus::OnTopLevelWindowCreated(hWnd, lpClassName, dwStyle, dwExStyle, creator);
+	}
 	if (SUCCEEDED(hWnd))
 	{
 		LOG(7, "\tSuccess: 0x%p\n", hWnd);
@@ -1593,10 +2317,35 @@ HWND WINAPI hook_CreateWindowExW(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR l
 		// it) create windows of their own first, so the count lands on one of those. Kept
 		// only as a stand-in until the D3D device says which window it presents to, which
 		// AdoptGameWindow treats as authoritative.
+		// The game's own window, matched exactly: BBCF.exe creates it in FUN_0044F060
+		// (RegisterClassExW with WndProc 0x0044F2D0, then CreateWindowExW with style
+		// 0x00CA0000, no parent and its own module as hInstance). Unlike the count this cannot land on a DirectShow, IME or overlay window,
+		// so it corrects an earlier wrong guess. On 2026-10-14 the count latched 0x00151D30,
+		// no device ever reported (the factory hook was late), and the game ran in
+		// 0x050419A6 the whole session with the overlay and the keyboard pointed elsewhere.
+		static bool s_gameWindowMatched = false;
+		const HMODULE gameModule = GetModuleHandleW(nullptr);
+		HMODULE callerModule = nullptr;
+		GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCWSTR>(_ReturnAddress()), &callerModule);
+		// The caller check alone would miss it if another overlay hooks CreateWindowExW on
+		// top of us, hence the style as an alternative.
+		const bool gameCreated = callerModule == gameModule || dwStyle == 0x00CA0000;
+		if (!s_gameWindowMatched && hWndParent == nullptr && hInstance == gameModule && gameCreated)
+		{
+			s_gameWindowMatched = true;
+			LOG(1, "[GameWindow] CreateWindowExW #%d is the game's own window 0x%p (created by BBCF.exe with its own hInstance)\n",
+				counter, hWnd);
+			AdoptGameWindow(hWnd, false, "CreateWindowExW (game's window class)");
+		}
+
 		if (counter == 2)
 		{
 			LOG(2, "Correct window: 0x%p\n", hWnd);
-			AdoptGameWindow(hWnd, false, "CreateWindowExW #2");
+			if (!s_gameWindowMatched)
+			{
+				AdoptGameWindow(hWnd, false, "CreateWindowExW #2");
+			}
 
 			// Second sweep, now that the game is past early startup: catches a
 			// d3d9/dxgi proxy loaded after placeHooks_detours ran, and shows
@@ -1654,6 +2403,8 @@ HWND WINAPI hook_CreateWindowExW(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR l
 // Idempotent, and safe to fail: if d3d9.dll is not loaded yet there is nothing to
 // hook and no device to miss, and placeHooks_detours calls this again at the point
 // it always used to install them.
+static bool s_d3d9ExportForeignOwnedAtStartup = false;
+
 bool placeD3D9FactoryHooks_detours()
 {
 	static bool s_placed = false;
@@ -1684,6 +2435,7 @@ bool placeD3D9FactoryHooks_detours()
 
 	// Sampled before our own detour lands, or the answer is always "us".
 	const bool foreignOwnerAtStartup = IsExportForeignOwned(pDirect3DCreate9Ex, hM_d3d9);
+	s_d3d9ExportForeignOwnedAtStartup = foreignOwnerAtStartup;
 	if (foreignOwnerAtStartup)
 	{
 		LOG(0, "[HookDiag] Direct3DCreate9Ex is already hooked by another module before we install\n");
@@ -1693,6 +2445,83 @@ bool placeD3D9FactoryHooks_detours()
 	orig_Direct3DCreate9 = (Direct3DCreate9_t)InstallDetour(pDirect3DCreate9, (LPBYTE)hook_Direct3DCreate9, "Direct3DCreate9");
 	ArmWatchdog(g_watchedD3DCreate9Ex, pDirect3DCreate9Ex, "Direct3DCreate9Ex", true);
 	ArmWatchdog(g_watchedD3DCreate9, pDirect3DCreate9, "Direct3DCreate9");
+	// Watched from the moment the detour lands, not once settings are loaded. Hooking this
+	// early, other hookers that used to patch the export before us (a heap trampoline at
+	// 0x76860C4A on the dev machine, 90 ms later) now patch it after us, and the fallback
+	// policy below only runs once settings.ini has been read - up to ~400 ms on a cold disk.
+	StartEarlyEvictionWatch();
+	StartSimulatedOptimus(pDirect3DCreate9Ex);
+	return true;
+}
+
+// The game opens every data file with no sharing (CreateFileA(path, GENERIC_READ, 0, ...,
+// OPEN_EXISTING) in its file reader, 0x0044xxxx / 0x00450xxx). A second copy of the game
+// loading the same .pac at the same moment gets a failed open, a null file slot, and the
+// BBCF+0x57B5A crash (four Replay AI worker copies, 2026-11-13). Read-only opens of existing
+// files are let through with FILE_SHARE_READ instead: nothing changes for a single copy.
+namespace
+{
+	typedef HANDLE(WINAPI* CreateFileA_t)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+	CreateFileA_t g_gameCreateFileA = nullptr;
+
+	HANDLE WINAPI CreateFileA_SharedRead(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
+		DWORD disposition, DWORD flags, HANDLE templateFile)
+	{
+		if (access == GENERIC_READ && share == 0 && disposition == OPEN_EXISTING)
+			share = FILE_SHARE_READ;
+		// The game reads its data unbuffered (FILE_FLAG_NO_BUFFERING, FileReaderThread
+		// 0x44FB70, synchronous reads), so every battle load reads the characters, stage and
+		// common files from the disk again. The reads go through Windows' file cache instead:
+		// each file comes off the disk once and from memory on every load after it. (A
+		// buffered read takes the sector-sized requests of an unbuffered one as they are; the
+		// cache is system memory, not the game's 2 GB.)
+		//  - A bot build loads a battle per replay in several copies of the game at once:
+		//    measured 2026-11-15 on a hard disk, eight copies read 99 MB/s without pause,
+		//    queued five deep, and a load took 4.9 s against 2.5 s alone. Bot builds were the
+		//    only users of this until 2026-12-18.
+		//  - Every player's match load: the frames the game freezes for while the VS screen
+		//    comes up and while the battle starts are its own loading (the same with no mod at
+		//    all). Measured 2026-12-18 on a hard disk, training from the character select:
+		//    VS screen ~0.9-1.3 s and battle start ~0.7-0.9 s of frozen frames (vanilla up to
+		//    3.7 s); with the files cached 0.23 s and 0.43 s - what is left is the game making
+		//    its textures, not reading. The first load after the files left the cache is
+		//    unchanged. D:\Temp\matchload has the runs.
+		if (access == GENERIC_READ && disposition == OPEN_EXISTING && (flags & FILE_FLAG_NO_BUFFERING))
+			flags &= ~FILE_FLAG_NO_BUFFERING;
+		return g_gameCreateFileA(name, access, share, security, disposition, flags, templateFile);
+	}
+}
+
+bool InstallSharedFileReadHook()
+{
+	if (g_gameCreateFileA)
+		return true;
+	void** slot = FindImportSlot(GetModuleHandleA(nullptr), "kernel32.dll", "CreateFileA");
+	if (!slot || !IsPlausibleImportTarget(*slot))
+		return false;
+	DWORD oldProtect = 0;
+	if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProtect))
+		return false;
+	g_gameCreateFileA = reinterpret_cast<CreateFileA_t>(*slot);
+	*slot = reinterpret_cast<void*>(&CreateFileA_SharedRead);
+	VirtualProtect(slot, sizeof(void*), oldProtect, &oldProtect);
+	LOG(1, "[Hooks] game file opens are shared for reading (CreateFileA import)\n");
+	return true;
+}
+
+// The import-table fallback half of the D3D9 factory hooks. Split out because it reads
+// D3D9IatFallbackHook, and the detours above now go in before settings.ini is read (on a
+// cold disk reading it took ~380 ms, long enough for the game to create its device first).
+// Runs once settings are loaded; idempotent, and a no-op if the detours never went in.
+bool applyD3D9IatFallbackPolicy_detours()
+{
+	static bool s_applied = false;
+	if (s_applied || !orig_Direct3DCreate9Ex)
+	{
+		return s_applied;
+	}
+	s_applied = true;
+	const bool foreignOwnerAtStartup = s_d3d9ExportForeignOwnedAtStartup;
 
 	// Decide up front whether the export is contested. Waiting for the
 	// watchdog to observe an eviction is a race we can lose - on the reporting
@@ -1711,10 +2540,23 @@ bool placeD3D9FactoryHooks_detours()
 	{
 		InstallD3DIatHook("export already owned by a foreign module at startup");
 	}
+	else if (iatMode == 1 && OptimusInjectorLoaded())
+	{
+		// Since b079319 we hook before nvd3d9wrap does, so the export is not foreign-owned
+		// yet - its prologue is only NVIDIA's heap stub, which also looks like the
+		// harmless overlay trampolines seen on most machines. The injector being loaded is
+		// the signal that survives the ordering.
+		InstallD3DIatHook("NVIDIA Optimus injector loaded (nvinit/nvd3d9wrap)");
+	}
 	else
 	{
 		LOG(2, "[HookDiag][IAT] Fallback not needed at startup (mode=%d, foreignOwner=%d)\n",
 			iatMode, foreignOwnerAtStartup ? 1 : 0);
+	}
+
+	if (iatMode == 1 && !g_iatHookInstalled)
+	{
+		StartEarlyEvictionWatch(); // normally already running since the detours went in
 	}
 
 	return true;
@@ -1785,6 +2627,7 @@ bool placeSteamInitHook_detours()
 bool placeHooks_detours()
 {
 	LOG(1, "placeHooks_detours\n");
+	NoFocusArm();
 
 	LogOsVersion();
 	LogDisplayAdapters();
@@ -1816,6 +2659,7 @@ bool placeHooks_detours()
 	PBYTE pSteamAPI_ISteamUserStats_UploadLeaderboardScore = hM_steam_api ? (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_ISteamUserStats_UploadLeaderboardScore") : nullptr;
 	PBYTE pCreateWindowExW = hM_user32 ? (PBYTE)GetProcAddress(hM_user32, "CreateWindowExW") : nullptr;
 
+	InstallSharedFileReadHook();
 	HookOptionalDetour((PBYTE)pDirect3DCreate9Ex, "Direct3DCreate9Ex");
 	HookOptionalDetour((PBYTE)pDirect3DCreate9, "Direct3DCreate9");
 	HookOptionalDetour((PBYTE)pD3DXCreateEffect, "D3DXCreateEffect");
@@ -1851,6 +2695,7 @@ bool placeHooks_detours()
 	// this is a no-op. Still called here so the hooks land even if d3d9.dll had not
 	// been loaded yet at that point - this is where they always used to be installed.
 	placeD3D9FactoryHooks_detours();
+	applyD3D9IatFallbackPolicy_detours();
 
 	orig_D3DXCreateEffect = (D3DXCreateEffect_t)InstallDetour(pD3DXCreateEffect, (LPBYTE)hook_D3DXCreateEffect, "D3DXCreateEffect");
 	orig_D3DXCreateSprite = (D3DXCreateSprite_t)InstallDetour(pD3DXCreateSprite, (LPBYTE)hook_D3DXCreateSprite, "D3DXCreateSprite");
@@ -1872,6 +2717,11 @@ bool placeHooks_detours()
 	// if (pSteamAPI_ISteamUserStats_FindLeaderboard) orig_SteamAPI_ISteamUserStats_FindLeaderboard = ...
 	orig_SteamAPI_ISteamUserStats_UploadLeaderboardScore = (SteamAPI_ISteamUserStats_UploadLeaderboardScore_t)InstallDetour(pSteamAPI_ISteamUserStats_UploadLeaderboardScore, (LPBYTE)hook_SteamAPI_ISteamUserStats_UploadLeaderboardScore, "SteamAPI_ISteamUserStats_UploadLeaderboardScore");
 	orig_CreateWindowExW = (CreateWindowExW_t)InstallDetour(pCreateWindowExW, (LPBYTE)hook_CreateWindowExW, "CreateWindowExW");
+	if (BotFarm::IsWorker() && hM_steam_api)
+	{
+		PBYTE pSteamAPI_WriteMiniDump = (PBYTE)GetProcAddress(hM_steam_api, "SteamAPI_WriteMiniDump");
+		orig_SteamAPI_WriteMiniDump = (SteamAPI_WriteMiniDump_t)InstallDetour(pSteamAPI_WriteMiniDump, (LPBYTE)hook_SteamAPI_WriteMiniDump, "SteamAPI_WriteMiniDump");
+	}
 
 	return true;
 }

@@ -1,7 +1,13 @@
 #include "interfaces.h"
 
+#include "ExitDiagnostics.h"
+#include "GameFocus.h"
 #include "logger.h"
 #include "utils.h"
+#include "Hooks/hooks_detours.h"
+#include "Audio/CdArt.h"
+#include "Audio/MusicCatalog.h"
+#include "Game/StageCatalog.h"
 
 interfaces_t g_interfaces = {};
 gameProc_t g_gameProc = {};
@@ -20,6 +26,9 @@ void AdoptGameWindow(HWND hwnd, bool fromDevice, const char* source)
 	{
 		return;
 	}
+
+	// No-op unless this is the main thread; see ExitDiagnostics::InstallWindowHooks.
+	ExitDiagnostics::InstallWindowHooks();
 
 	// A guess never overrides an answer.
 	if (!fromDevice && g_gameWindowFromDevice)
@@ -46,6 +55,8 @@ void AdoptGameWindow(HWND hwnd, bool fromDevice, const char* source)
 				previous == hwnd ? "; the earlier guess already agreed" : "");
 		}
 
+		if (!g_gameWindowFromDevice)
+			NoFocusOnGameWindow(hwnd);
 		g_gameWindowFromDevice = true;
 	}
 
@@ -55,6 +66,9 @@ void AdoptGameWindow(HWND hwnd, bool fromDevice, const char* source)
 	}
 
 	g_gameProc.hWndGameWindow = hwnd;
+	// The first window adopted is nearly always final (the exact class match in
+	// hook_CreateWindowExW); a later correction is logged above and below.
+	GameFocus::Start(hwnd);
 
 	if (previous != nullptr)
 	{
@@ -76,6 +90,21 @@ bool IsGameWindowFromDevice()
 void InitManagers()
 {
 	LOG(1, "InitManagers\n");
+
+	// The F1 menu's first pictures (the stage card, the CDs): their caches read once the game
+	// first reaches the title or main menu (the overlay comes up there too), on the background
+	// I/O thread, the cache read itself at normal disk priority (GameArchive::LoadImageCache) so
+	// it does not wait behind the game's reads (at background priority they were 2-3 s late
+	// after the title on a cold disk). Not at DLL start: there they competed with the game's own
+	// boot loading on a hard drive. Pixels only; the textures are made when drawn.
+	static bool s_picturesAsked = false;
+	if (!s_picturesAsked)
+	{
+		s_picturesAsked = true;
+		StageCatalog::Preload();   // first: the F1 Game page's stage card is the first picture on screen
+		MusicCatalog::Preload();
+		CdArt::PreloadCache();
+	}
 	
 	if (g_interfaces.pSteamNetworkingWrapper &&
 		g_interfaces.pSteamUserWrapper &&
